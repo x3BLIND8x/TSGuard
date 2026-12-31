@@ -674,6 +674,30 @@ static void toggle_channel_name(uint64 schid, uint64 channel)
     ts3Functions.freeMemory(server);
 }
 
+static void restore_channel_name(uint64 schid, const TSGChannelName* rule)
+{
+    char* name = NULL;
+    unsigned int err;
+    if (!ts3Functions.getChannelVariableAsString || !ts3Functions.setChannelVariableAsString ||
+        !ts3Functions.flushChannelUpdates ||
+        ts3Functions.getChannelVariableAsString(schid, rule->channel, CHANNEL_NAME, &name) != 0 || !name) return;
+
+    if (strcmp(rule->name, name)) {
+        err = ts3Functions.setChannelVariableAsString(schid, rule->channel, CHANNEL_NAME, rule->name);
+        if (!err) err = ts3Functions.flushChannelUpdates(schid, rule->channel, NULL);
+        if (err) tsg_print(schid, "Could not restore channel name %s (error %u).", rule->name, err);
+    }
+    ts3Functions.freeMemory(name);
+}
+
+static void restore_guarded_channel_names(uint64 schid, const char* server)
+{
+    const TSGChannelName* rule;
+    for (rule = guarded_channel_names; rule; rule = rule->next) {
+        if (!strcmp(rule->server, server)) restore_channel_name(schid, rule);
+    }
+}
+
 static uint64 get_self_dbid(uint64 schid)
 {
     TSGServerState* st = state_for(schid);
@@ -1353,7 +1377,10 @@ TSG_EXPORT int ts3plugin_init(void)
             int status;
             if (st && ts3Functions.getConnectionStatus &&
                 ts3Functions.getConnectionStatus(schids[i], &status) == 0 &&
-                status == STATUS_CONNECTION_ESTABLISHED) capture_connection_snapshot(schids[i], st, 0);
+                status == STATUS_CONNECTION_ESTABLISHED) {
+                capture_connection_snapshot(schids[i], st, 0);
+                restore_guarded_channel_names(schids[i], st->server_uid);
+            }
         }
         ts3Functions.freeMemory(schids);
     }
@@ -1674,6 +1701,7 @@ TSG_EXPORT void ts3plugin_onConnectStatusChangeEvent(uint64 schid, int newStatus
         size_t i;
         st->server_uid[0] = '\0';
         capture_connection_snapshot(schid, st, 0);
+        restore_guarded_channel_names(schid, st->server_uid);
         if (auto_kick_list && ts3Functions.getClientList && ts3Functions.freeMemory &&
             ts3Functions.getClientList(schid, &clients) == 0 && clients) {
             for (i = 0; clients[i]; ++i) auto_kick_on_entry(schid, clients[i]);
@@ -1838,26 +1866,13 @@ TSG_EXPORT void ts3plugin_onUpdateChannelEditedEvent(uint64 schid, uint64 channe
 {
     TSGChannelName* rule;
     char* server;
-    char* name = NULL;
-    unsigned int err;
     (void)invokerID;
     (void)invokerName;
     (void)invokerUniqueIdentifier;
-    if (!guarded_channel_names || !ts3Functions.getChannelVariableAsString ||
-        !ts3Functions.setChannelVariableAsString || !ts3Functions.flushChannelUpdates) return;
-
-    server = get_server_uid(schid);
-    if (!server) return;
+    if (!guarded_channel_names || !(server = get_server_uid(schid))) return;
     rule = *find_channel_name_rule(server, channelID);
     ts3Functions.freeMemory(server);
-    if (!rule || ts3Functions.getChannelVariableAsString(schid, channelID, CHANNEL_NAME, &name) != 0 || !name) return;
-
-    if (strcmp(rule->name, name)) {
-        err = ts3Functions.setChannelVariableAsString(schid, channelID, CHANNEL_NAME, rule->name);
-        if (!err) err = ts3Functions.flushChannelUpdates(schid, channelID, NULL);
-        if (err) tsg_print(schid, "Could not restore channel name %s (error %u).", rule->name, err);
-    }
-    ts3Functions.freeMemory(name);
+    if (rule) restore_channel_name(schid, rule);
 }
 
 TSG_EXPORT void ts3plugin_onDelChannelEvent(uint64 schid, uint64 channelID, anyID invokerID,

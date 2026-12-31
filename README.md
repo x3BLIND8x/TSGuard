@@ -37,7 +37,7 @@ Settings and lists are saved in `tsguard.conf` in your TeamSpeak config folder. 
 - **Kick back after reconnect:** Enable **Kick back after reconnect** as well as **Anti Server Kick**. TSGuard looks up the kicker’s identity after reconnecting to the same server and requests one server kick if that person is still connected.
 - **Kick clients who server-kick others:** Enable this toggle to request a server kick for the kicker when your client sees another person get server-kicked. Both kick-back options rely on your TeamSpeak permissions and ignore kicks from TSGuard to avoid loops.
 - **Auto-kick list:** Right-click a client and choose **Plugins → TSGuard → Add to auto-kick (this server)**. TSGuard asks to kick that identity now and when it becomes visible again. Click the entry at the bottom of the TSGuard menu to remove it.
-- **Restore a channel name:** Right-click a channel and choose **Plugins → TSGuard → Guard / unguard channel name** to save its current name. TSGuard restores that name when someone edits it, if your permissions allow. Click the same item again to stop guarding the name or before intentionally changing it.
+- **Restore a channel name:** Right-click a channel and choose **Plugins → TSGuard → Guard / unguard channel name** to save its current name. TSGuard restores that name when someone edits it or when you connect after an offline change, if your permissions allow. Click the same item again to stop guarding the name or before intentionally changing it.
 - **Auto Away:** Sets Away after five minutes without input or voice activity in TeamSpeak and clears it when you return.
 - **Auto Close Server Message:** Dismisses host-message dialogs that appear within five seconds of joining or reconnecting.
 

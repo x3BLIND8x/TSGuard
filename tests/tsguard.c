@@ -398,11 +398,19 @@ static void channel_name_guard(void)
     assert(channel_updates == 1);
     ts3plugin_onUpdateChannelEditedEvent(1, 2, 42, "Self", "my-client");
     assert(channel_updates == 1); /* The restore event itself must not trigger another rename. */
+    ts3plugin_onConnectStatusChangeEvent(1, STATUS_DISCONNECTED, 0);
+    channel_name = "Renamed while disconnected";
+    ts3plugin_onConnectStatusChangeEvent(2, STATUS_CONNECTION_ESTABLISHED, 0);
+    assert(channel_updates == 1);
+    ts3plugin_onConnectStatusChangeEvent(1, STATUS_CONNECTION_ESTABLISHED, 0);
+    assert(channel_updates == 2 && !strcmp(channel_name, "Original name"));
+    ts3plugin_onConnectStatusChangeEvent(1, STATUS_CONNECTION_ESTABLISHED, 0);
+    assert(channel_updates == 2); /* Already restored. */
     ts3plugin_onMenuItemEvent(1, PLUGIN_MENU_TYPE_CHANNEL, TSG_MENU_GUARD_CHANNEL_NAME, 2);
     assert(!guarded_channel_names);
     channel_name = "Changed name";
     ts3plugin_onUpdateChannelEditedEvent(1, 2, 5, "Editor", "client");
-    assert(channel_updates == 1);
+    assert(channel_updates == 2);
 }
 
 int main(void)

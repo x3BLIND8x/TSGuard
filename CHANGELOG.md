@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.2
+
+- Restore guarded channel names on connect if they were changed while you were offline.
+
 ## 1.1.1
 
 - Keep TSGuard chat messages readable on light and dark chat backgrounds.
