@@ -1,24 +1,20 @@
 # TSGuard
 
-A TeamSpeak 3 plugin for Windows x64 and Linux x64. Use **Plugins → TSGuard** to enable features for the current server tab.
+TSGuard is a TeamSpeak 3 client plugin for Windows x64 and Linux x64. It can reconnect in the background after a kick, return you to your last channel, and automate tasks like setting Away or restoring a channel name.
+
+[Download the latest release](https://github.com/x3BLIND8x/TSGuard/releases/latest) · [Changelog](CHANGELOG.md) · [Report an issue](https://github.com/x3BLIND8x/TSGuard/issues/new)
 
 ## Install
 
-Quit TeamSpeak completely before copying the file. Download the file for your OS from the [latest release](https://github.com/x3BLIND8x/TSGuard/releases/latest). These commands assume it is in your Downloads folder.
+Quit TeamSpeak completely before copying the file.
 
 ### Windows x64
 
-Download [`tsguard_win64.dll`](https://github.com/x3BLIND8x/TSGuard/releases/latest/download/tsguard_win64.dll). Paste this into PowerShell:
-
-```powershell
-$plugins = Join-Path $env:APPDATA 'TS3Client\plugins'
-New-Item -ItemType Directory -Force -Path $plugins | Out-Null
-Copy-Item -LiteralPath "$HOME\Downloads\tsguard_win64.dll" -Destination $plugins -Force
-```
+Copy [`tsguard_win64.dll`](https://github.com/x3BLIND8x/TSGuard/releases/latest/download/tsguard_win64.dll) to `%APPDATA%\TS3Client\plugins\`.
 
 ### Linux x64
 
-Download [`tsguard.so`](https://github.com/x3BLIND8x/TSGuard/releases/latest/download/tsguard.so). Paste this into a terminal:
+Download [`tsguard.so`](https://github.com/x3BLIND8x/TSGuard/releases/latest/download/tsguard.so) to your Downloads folder, then paste this into a terminal:
 
 ```sh
 mkdir -p "$HOME/.ts3client/plugins"
@@ -29,7 +25,13 @@ Reopen TeamSpeak 3. If TSGuard is disabled, turn it on in **Tools → Options �
 
 ## Use
 
-**●** means on; **○** means off. Settings and lists are saved in `tsguard.conf` in your TeamSpeak config folder. AntiMove / AntiKick and event logging are on by default; other toggles are off.
+Open **Plugins → TSGuard** to enable features for the current server tab.
+
+Toggleable features have two icons:\
+Toggle ON: ●\
+Toggle OFF: ○
+
+Settings and lists are saved in `tsguard.conf` in your TeamSpeak config folder. AntiMove / AntiKick and event logging are on by default; other toggles are off.
 
 - **Reconnect after a kick:** Enable **Anti Server Kick**. TSGuard reconnects without requesting focus and tries to rejoin the channel you were kicked from. It uses a bookmark if exactly one bookmark name matches the connection hostname (case-insensitive); otherwise it uses the last connection details with default profiles. **Anti Server Temporary Ban** waits until the ban expires, plus five seconds.
 - **Kick back after reconnect:** Enable **Kick back after reconnect** as well as **Anti Server Kick**. TSGuard looks up the kicker’s identity after reconnecting to the same server and requests one server kick if that person is still connected.

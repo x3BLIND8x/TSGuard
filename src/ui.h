@@ -11,6 +11,7 @@ void tsg_ui_start(void (*tick)(void), void (*activity)(void), int (*auto_close_h
 void tsg_ui_hook_controls(uint64_t (*current_server)(void), void (*populate)(uint64_t, void*),
                           void (*select)(uint64_t, int));
 void tsg_ui_stop(void);
+uint32_t tsg_ui_chat_color(void);
 void tsg_ui_keep_reconnect_in_background(void);
 void tsg_ui_close_host_messages(void);
 void tsg_ui_open_menu(uint64_t server, void (*populate)(uint64_t, void*),

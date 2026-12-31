@@ -72,6 +72,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           test "$GITHUB_REF_NAME" = "v$(cat VERSION)"
+          {
+            printf 'Download the file for your OS and follow the [installation instructions](https://github.com/%s/blob/%s/README.md#install).\n\n' "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME"
+            awk '/^## / { if (section++) exit; next } section' CHANGELOG.md
+          } > release-notes.md
           gh release create "$GITHUB_REF_NAME" --verify-tag --title "TSGuard $GITHUB_REF_NAME" \
-            --notes "Download the file for your OS and follow the [copy-paste instructions](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/README.md#install)." \
+            --notes-file release-notes.md \
             dist/tsguard_win64.dll dist/tsguard.so

@@ -6,10 +6,14 @@
 #include <QMainWindow>
 #include <QMenu>
 #include <QPointer>
+#include <QTextEdit>
+#include <QTextFrame>
 #include <QThread>
 #include <QTimer>
 #include <QWindow>
 
+#include <atomic>
+#include <cmath>
 #include <cstring>
 #include <typeinfo>
 
@@ -172,10 +176,53 @@ private:
 
 static ActivityTimer* timer;
 static QPointer<QMenu> controls;
+static std::atomic<uint32_t> chatColor{0};
+
+static double luminance(const QColor& color)
+{
+    const auto linear = [](double value) {
+        return value <= 0.04045 ? value / 12.92 : std::pow((value + 0.055) / 1.055, 2.4);
+    };
+    return 0.2126 * linear(color.redF()) + 0.7152 * linear(color.greenF()) + 0.0722 * linear(color.blueF());
+}
+
+extern "C" uint32_t tsg_ui_chat_color(void)
+{
+    // QWidget palettes must be read on the GUI thread.
+    if (!qApp || QThread::currentThread() != qApp->thread()) return chatColor.load();
+
+    const QTextEdit* chat = nullptr;
+    for (const auto* widget : QApplication::allWidgets()) {
+        const auto* text = qobject_cast<const QTextEdit*>(widget);
+        if (!text || (text->objectName() != QStringLiteral("ChatTab") && !text->inherits("ChatTab"))) continue;
+        chat = text;
+        if (text->isVisible()) break;
+    }
+
+    const QPalette palette = chat ? chat->viewport()->palette() : QApplication::palette("QTextEdit");
+    QColor background = palette.color(QPalette::Base);
+    QColor foreground = palette.color(QPalette::Text);
+    if (chat) {
+        const QBrush documentBackground = chat->document()->rootFrame()->frameFormat().background();
+        if (documentBackground.style() == Qt::SolidPattern && documentBackground.color().alpha() == 255) {
+            background = documentBackground.color();
+        }
+    }
+
+    const double base = luminance(background) + 0.05;
+    const double text = luminance(foreground) + 0.05;
+    if (qMax(base, text) / qMin(base, text) < 4.5) {
+        foreground = 1.05 / base > base / 0.05 ? Qt::white : Qt::black;
+    }
+    const uint32_t rgb = foreground.rgb() & 0xFFFFFFu;
+    chatColor.store(rgb);
+    return rgb;
+}
 
 extern "C" void tsg_ui_start(void (*tick)(void), void (*activity)(void), int (*auto_close_host_message)(void))
 {
     if (!qApp || QThread::currentThread() != qApp->thread()) return;
+    tsg_ui_chat_color();
     timer = new ActivityTimer(activity, auto_close_host_message);
     qApp->installEventFilter(timer);
     QObject::connect(timer, &QTimer::timeout, timer, tick);

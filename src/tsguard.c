@@ -524,8 +524,9 @@ static void tsg_print(uint64 schid, const char* fmt, ...)
     vsnprintf(body, sizeof(body), fmt, ap);
     va_end(ap);
 
-    snprintf(msg, sizeof(msg), "[b][TSGuard][/b] %s", body);
-    if (ts3Functions.printMessage) {
+    snprintf(msg, sizeof(msg), "[color=#%06x][b][TSGuard][/b] %s[/color]",
+             (unsigned int)tsg_ui_chat_color(), body);
+    if (schid && ts3Functions.printMessage) {
         ts3Functions.printMessage(schid, msg, PLUGIN_MESSAGE_TARGET_SERVER);
     } else if (ts3Functions.printMessageToCurrentTab) {
         ts3Functions.printMessageToCurrentTab(msg);
@@ -1177,9 +1178,7 @@ static void run_reconnect_task(const TSGReconnectTask* task)
 
     if (err != 0) {
         tsg_log(task->old_schid, LogLevel_WARNING, "Auto reconnect failed (error %u).", err);
-        if (ts3Functions.printMessageToCurrentTab) {
-            ts3Functions.printMessageToCurrentTab("[b][TSGuard][/b] Auto reconnect failed. Use your normal bookmark/connect action if this server uses a non-default identity/profile.");
-        }
+        tsg_print(0, "Auto reconnect failed. Use your normal bookmark/connect action if this server uses a non-default identity/profile.");
         return;
     }
 

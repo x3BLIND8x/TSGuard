@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.1.1
+
+- Keep TSGuard chat messages readable on light and dark chat backgrounds.
+- Clarify the menu icons and where to copy the Windows DLL.
+
 ## 1.1
 
 - Reconnect in the background after kicks and temporary bans. Use a uniquely named matching bookmark when available and return to the channel you left if possible.

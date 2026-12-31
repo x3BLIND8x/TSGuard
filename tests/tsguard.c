@@ -13,6 +13,7 @@ void tsg_ui_start(void (*tick)(void), void (*activity)(void), int (*auto_close_h
     (void)tick; (void)activity; (void)auto_close_host_message;
 }
 void tsg_ui_stop(void) {}
+uint32_t tsg_ui_chat_color(void) { return 0xf2f2f2; }
 void tsg_ui_hook_controls(uint64_t (*server)(void), void (*populate)(uint64_t, void*), void (*select)(uint64_t, int))
 {
     (void)server; (void)populate; (void)select;
@@ -28,6 +29,19 @@ void tsg_ui_add_action(void* menu, int id, const char* text, int enabled)
     (void)menu; (void)id; (void)text; (void)enabled;
 }
 void tsg_ui_add_separator(void* menu) { (void)menu; }
+
+static void mock_print(uint64 schid, const char* message, enum PluginMessageTarget target)
+{
+    assert(schid == 1 && target == PLUGIN_MESSAGE_TARGET_SERVER);
+    assert(!strcmp(message, "[color=#f2f2f2][b][TSGuard][/b] Hello[/color]"));
+}
+
+static void chat_output(void)
+{
+    ts3Functions.printMessage = mock_print;
+    tsg_print(1, "%s", "Hello");
+    ts3Functions.printMessage = NULL;
+}
 
 static unsigned int mock_id(uint64 schid, anyID* id)
 {
@@ -393,6 +407,7 @@ static void channel_name_guard(void)
 
 int main(void)
 {
+    chat_output();
     ts3Functions.getClientID = mock_id;
     ts3Functions.getConnectionStatus = mock_status;
     ts3Functions.getChannelOfClient = mock_channel;
