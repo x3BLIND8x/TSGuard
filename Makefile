@@ -1,7 +1,7 @@
 BUILD_DIR ?= build
 CMAKE ?= cmake
 
-.PHONY: all sdk configure build install clean
+.PHONY: all sdk configure build test
 
 all: build
 
@@ -14,8 +14,7 @@ configure:
 build: configure
 	$(CMAKE) --build "$(BUILD_DIR)" --config Release
 
-install: build
-	./scripts/install.sh "$(BUILD_DIR)/out/tsguard.so"
-
-clean:
-	rm -rf "$(BUILD_DIR)"
+test:
+	$(CMAKE) -E make_directory "$(BUILD_DIR)/tests"
+	$(CC) -std=c11 -Wall -Wextra -Wpedantic -I third_party/ts3client-pluginsdk/include tests/tsguard.c -pthread -o "$(BUILD_DIR)/tests/tsguard"
+	"$(BUILD_DIR)/tests/tsguard"

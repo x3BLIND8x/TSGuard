@@ -1,81 +1,77 @@
-name: Release
+name: Build and release
 
 on:
   push:
-    tags:
-      - 'v*'
+    branches: [main]
+    tags: ['v*']
+  pull_request:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  build-linux:
-    runs-on: ubuntu-latest
+  build:
+    strategy:
+      matrix:
+        include:
+          - platform: linux
+            runner: ubuntu-22.04
+            file: tsguard.so
+          - platform: windows
+            runner: windows-2022
+            file: tsguard_win64.dll
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
-      - name: Fetch TeamSpeak SDK
-        run: ./scripts/bootstrap-sdk.sh
-      - name: Configure
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-      - name: Build
-        run: cmake --build build --parallel
-      - name: Upload Linux binary
-        uses: actions/upload-artifact@v4
+      - name: Install Qt (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y qtbase5-dev
+      - name: Install Qt (Windows)
+        if: runner.os == 'Windows'
+        uses: jurplel/install-qt-action@v4
         with:
-          name: linux
-          path: build/out/tsguard.so
-
-  build-windows:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Fetch TeamSpeak SDK
+          version: '5.15.2'
+          arch: win64_msvc2019_64
+      - name: Configure (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          ./scripts/bootstrap-sdk.sh
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+      - name: Configure (Windows)
+        if: runner.os == 'Windows'
         shell: pwsh
-        run: ./scripts/bootstrap-sdk.ps1
-      - name: Configure
-        run: cmake -S . -B build -A x64
+        run: |
+          ./scripts/bootstrap-sdk.ps1
+          cmake -S . -B build -A x64
       - name: Build
         run: cmake --build build --config Release --parallel
-      - name: Upload Windows binary
-        uses: actions/upload-artifact@v4
+      - name: Run regression checks
+        if: runner.os == 'Linux'
+        run: make test
+      - uses: actions/upload-artifact@v4
+        if: startsWith(github.ref, 'refs/tags/')
         with:
-          name: windows
-          path: build/out/tsguard_win64.dll
+          name: ${{ matrix.platform }}
+          path: build/out/${{ matrix.file }}
+          if-no-files-found: error
 
   publish:
-    needs: [build-linux, build-windows]
-    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: build
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
-
-      - name: Download Linux binary
-        uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v4
         with:
-          name: linux
-          path: artifacts/linux
-
-      - name: Download Windows binary
-        uses: actions/download-artifact@v4
-        with:
-          name: windows
-          path: artifacts/windows
-
-      - name: Package release
+          path: dist
+          merge-multiple: true
+      - name: Publish the plugin files
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          python3 scripts/package_release.py \
-            --version "$VERSION" \
-            --linux artifacts/linux/tsguard.so \
-            --windows artifacts/windows/tsguard_win64.dll \
-            --out dist
-
-      - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          name: TSGuard
-          generate_release_notes: true
-          files: |
-            dist/TSGuard.ts3_plugin
-            dist/TSGuard-windows-amd64.zip
-            dist/TSGuard-linux-amd64.tar.gz
-            dist/SHA256SUMS.txt
+          test "$GITHUB_REF_NAME" = "v$(cat VERSION)"
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "TSGuard $GITHUB_REF_NAME" \
+            --notes "Download the file for your OS and follow the [copy-paste instructions](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/README.md#install)." \
+            dist/tsguard_win64.dll dist/tsguard.so

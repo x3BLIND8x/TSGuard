@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 file(READ "${CMAKE_SOURCE_DIR}/VERSION" TSGUARD_VERSION)
 string(STRIP "${TSGUARD_VERSION}" TSGUARD_VERSION)
-project(TSGuard VERSION ${TSGUARD_VERSION} LANGUAGES C)
+project(TSGuard VERSION ${TSGUARD_VERSION} LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -12,7 +12,11 @@ if(NOT EXISTS "${TS3_SDK_DIR}/include/ts3_functions.h")
     message(FATAL_ERROR "TeamSpeak Plugin SDK missing. Run scripts/bootstrap-sdk.sh (Linux/macOS/Git Bash) or scripts/bootstrap-sdk.ps1 (Windows), then configure again.")
 endif()
 
-add_library(tsguard SHARED src/tsguard.c)
+find_package(Qt5 5.15 REQUIRED COMPONENTS Widgets)
+
+add_library(tsguard SHARED src/tsguard.c src/ui.cpp)
+target_compile_features(tsguard PRIVATE cxx_std_17)
+target_link_libraries(tsguard PRIVATE Qt5::Widgets)
 target_include_directories(tsguard PRIVATE "${TS3_SDK_DIR}/include")
 target_compile_definitions(tsguard PRIVATE TSG_VERSION="${TSGUARD_VERSION}")
 
@@ -48,13 +52,6 @@ else()
     set_target_properties(tsguard PROPERTIES OUTPUT_NAME "tsguard")
     find_package(Threads REQUIRED)
     target_link_libraries(tsguard PRIVATE Threads::Threads)
-
-    find_package(X11)
-    if(X11_FOUND)
-        target_compile_definitions(tsguard PRIVATE TSG_HAVE_X11=1)
-        target_include_directories(tsguard PRIVATE ${X11_INCLUDE_DIR})
-        target_link_libraries(tsguard PRIVATE ${X11_LIBRARIES})
-    endif()
 
     target_compile_options(tsguard PRIVATE -Wall -Wextra -Wpedantic -fvisibility=hidden)
 endif()

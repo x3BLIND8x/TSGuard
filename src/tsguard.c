@@ -3,6 +3,7 @@
 #endif
 
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -15,18 +16,13 @@
 #define strtok_r strtok_s
 #else
 #include <pthread.h>
-#include <stdatomic.h>
 #include <strings.h>
-#include <unistd.h>
-#ifdef TSG_HAVE_X11
-#include <X11/Xatom.h>
-#include <X11/Xlib.h>
-#endif
 #endif
 
 #include "teamspeak/public_definitions.h"
 #include "teamspeak/public_rare_definitions.h"
 #include "ts3_functions.h"
+#include "ui.h"
 
 #if defined(_WIN32)
 #define TSG_EXPORT __declspec(dllexport)
@@ -45,19 +41,24 @@
 #define TSG_NICK_MAX 128
 #define TSG_GUARD_WINDOW_MS 5000ULL
 #define TSG_GUARD_MAX_ACTIONS 3
-#define TSG_RECONNECT_GUARD_WINDOW_MS 30000ULL
-#define TSG_RECONNECT_GUARD_MAX_ACTIONS 3
 #define TSG_ECHO_LOOP_WINDOW_MS 5000ULL
-#define TSG_AUTO_AWAY_SECONDS 300ULL
-#define TSG_WORKER_SLEEP_MS 250ULL
-#define TSG_HOST_MESSAGE_CLOSE_DELAY_MS 700ULL
+#define TSG_AUTO_AWAY_MS 300000ULL
+#define TSG_RECONNECT_RETRY_MS 250ULL
+#define TSG_HOST_MESSAGE_CLOSE_MS 5000ULL
+#define TSG_RESTORE_CHANNEL_TIMEOUT_MS 30000ULL
 #define TSG_CONFIG_NAME "tsguard.conf"
+#define TSG_UID_MAX 128
+#define TSG_CHANNEL_NAME_MAX (TS3_MAX_SIZE_CHANNEL_NAME * 4 + 1)
+#define TSG_KICK_REASON "TSGuard auto-kick"
 
-#define TSG_ON  "[color=#00d26a][b]ON[/b][/color]"
-#define TSG_OFF "[color=#ff5c5c][b]OFF[/b][/color]"
+#define TSG_ON  "[b]ON[/b]"
+#define TSG_OFF "[b]OFF[/b]"
 
 enum {
     TSG_MENU_FOLLOW_CLIENT = 1,
+    TSG_MENU_ADD_AUTO_KICK,
+    TSG_MENU_OPEN_CONTROLS,
+    TSG_MENU_GUARD_CHANNEL_NAME,
 
     TSG_MENU_TOGGLE_ANTIMOVE = 10,
     TSG_MENU_TOGGLE_SERVER_KICK = 11,
@@ -68,14 +69,10 @@ enum {
     TSG_MENU_RETURN_LAST = 16,
     TSG_MENU_TOGGLE_HOST_MESSAGE = 17,
 
-    TSG_MENU_STATUS_HEADER = 100,
-    TSG_MENU_STATUS_ANTIMOVE = 101,
-    TSG_MENU_STATUS_SERVER_KICK = 102,
-    TSG_MENU_STATUS_TEMP_BAN = 103,
-    TSG_MENU_STATUS_ECHO = 104,
-    TSG_MENU_STATUS_AUTO_AWAY = 105,
-    TSG_MENU_STATUS_GROUP_GUARD = 106,
-    TSG_MENU_STATUS_HOST_MESSAGE = 107,
+    TSG_MENU_TOGGLE_LOGGING = 18,
+    TSG_MENU_TOGGLE_KICK_BACK = 19,
+    TSG_MENU_TOGGLE_KICK_GUARD = 20,
+    TSG_MENU_REMOVE_AUTO_KICK = 100,
 };
 
 enum {
@@ -96,6 +93,8 @@ typedef struct {
     int anti_group_removal;
     int auto_close_host_message;
     int logging;
+    int kick_back;
+    int kick_guard;
 
     anyID follow_client;
     anyID self_id;
@@ -106,13 +105,9 @@ typedef struct {
     uint64 tracked_channel_group;
     uint64 tracked_channel_for_group;
 
-    unsigned int suppress_self_move_events;
-    uint64_t guard_window_start_ms;
-    unsigned int guard_actions;
+    uint64 requested_channel;
     uint64_t group_guard_window_start_ms;
     unsigned int group_guard_actions;
-    uint64_t reconnect_guard_window_start_ms;
-    unsigned int reconnect_guard_actions;
 
     anyID last_text_echo_peer;
     uint64_t last_text_echo_hash;
@@ -122,29 +117,42 @@ typedef struct {
     uint64_t last_poke_echo_ms;
 
     int auto_away_owned;
-    int host_message_close_pending;
-    uint64_t host_message_close_at_ms;
+    int is_talking;
+    uint64_t host_message_close_until_ms;
+    uint64_t restore_channel_until_ms;
+    uint64 restore_channel;
+    char restore_password[TSG_CONNECT_MAX];
+    char restore_server_uid[TSG_UID_MAX];
+    char kick_back_target[TSG_UID_MAX];
+    uint64_t kick_back_until_ms;
 
+    char bookmark_uuid[TSG_CONNECT_MAX];
+    char server_uid[TSG_UID_MAX];
     char host[TSG_CONNECT_MAX];
     unsigned short port;
     char server_password[TSG_CONNECT_MAX];
     char nickname[TSG_NICK_MAX];
+    uint64 channel_id;
     char channel_path[TSG_CONNECT_MAX];
     char channel_password[TSG_CONNECT_MAX];
 
     int reconnect_pending;
     int reconnect_kind;
     uint64_t reconnect_at_ms;
-    uint64 reconnect_ban_seconds;
+    char reconnect_kicker[TSG_UID_MAX];
 } TSGServerState;
 
 typedef struct {
     int valid;
     uint64 old_schid;
     int kind;
+    char bookmark_uuid[TSG_CONNECT_MAX];
+    char server_uid[TSG_UID_MAX];
+    char kicker[TSG_UID_MAX];
     char address[TSG_CONNECT_MAX + 32];
     char server_password[TSG_CONNECT_MAX];
     char nickname[TSG_NICK_MAX];
+    uint64 channel_id;
     char channel_path[TSG_CONNECT_MAX];
     char channel_password[TSG_CONNECT_MAX];
 } TSGReconnectTask;
@@ -158,23 +166,58 @@ typedef struct {
     int anti_group_removal;
     int auto_close_host_message;
     int logging;
+    int kick_back;
+    int kick_guard;
 } TSGPreferences;
 
+typedef struct {
+    int id;
+    const char* command;
+    const char* label;
+    const char* hotkey;
+    size_t offset;
+} TSGToggle;
+
+static const TSGToggle toggles[] = {
+    {TSG_MENU_TOGGLE_ANTIMOVE, "antimove", "AntiMove / AntiKick", "tsg_toggle_antimove", offsetof(TSGServerState, anti_move)},
+    {TSG_MENU_TOGGLE_SERVER_KICK, "serverkick", "Anti Server Kick", "tsg_toggle_serverkick", offsetof(TSGServerState, anti_server_kick)},
+    {TSG_MENU_TOGGLE_TEMP_BAN, "tempban", "Anti Server Temporary Ban", "tsg_toggle_tempban", offsetof(TSGServerState, anti_temp_ban)},
+    {TSG_MENU_TOGGLE_ECHO_BACK, "echo", "Poke/Message Back", "tsg_toggle_echo", offsetof(TSGServerState, echo_back)},
+    {TSG_MENU_TOGGLE_AUTO_AWAY, "autoaway", "Auto Away (5 min)", "tsg_toggle_autoaway", offsetof(TSGServerState, auto_away)},
+    {TSG_MENU_TOGGLE_GROUP_GUARD, "groups", "Anti Group Removal", "tsg_toggle_groups", offsetof(TSGServerState, anti_group_removal)},
+    {TSG_MENU_TOGGLE_HOST_MESSAGE, "hostmessage", "Auto Close Server Message", "tsg_toggle_hostmessage", offsetof(TSGServerState, auto_close_host_message)},
+    {TSG_MENU_TOGGLE_LOGGING, "logging", "Event logging", NULL, offsetof(TSGServerState, logging)},
+    {TSG_MENU_TOGGLE_KICK_BACK, "kickback", "Kick back after reconnect", NULL, offsetof(TSGServerState, kick_back)},
+    {TSG_MENU_TOGGLE_KICK_GUARD, "kickguard", "Kick clients who server-kick others", NULL, offsetof(TSGServerState, kick_guard)},
+};
+
+typedef struct TSGAutoKick {
+    struct TSGAutoKick* next;
+    char server[TSG_UID_MAX];
+    char client[TSG_UID_MAX];
+    char nickname[TSG_NICK_MAX];
+} TSGAutoKick;
+
+typedef struct TSGChannelName {
+    struct TSGChannelName* next;
+    char server[TSG_UID_MAX];
+    uint64 channel;
+    char name[TSG_CHANNEL_NAME_MAX];
+} TSGChannelName;
+
 static struct TS3Functions ts3Functions;
-static TSGPreferences preferences = {1, 0, 0, 0, 0, 0, 0, 1};
-static char preferences_path[TSG_CONNECT_MAX * 2];
+static TSGPreferences preferences = {.anti_move = 1, .logging = 1};
+static char preferences_path[TSG_CONNECT_MAX * 2 + sizeof(TSG_CONFIG_NAME)];
 static TSGServerState states[TSG_MAX_SERVERS];
+static TSGAutoKick* auto_kick_list;
+static TSGChannelName* guarded_channel_names;
+static uint64_t last_activity_ms;
 static char* pluginID = NULL;
 #ifdef _WIN32
-static HANDLE worker_thread = NULL;
-static volatile LONG worker_stop = 0;
 static SRWLOCK state_mutex = SRWLOCK_INIT;
 #else
-static pthread_t worker_thread;
-static atomic_int worker_stop;
 static pthread_mutex_t state_mutex = PTHREAD_MUTEX_INITIALIZER;
 #endif
-static int worker_started = 0;
 
 static void state_lock(void)
 {
@@ -194,24 +237,6 @@ static void state_unlock(void)
 #endif
 }
 
-static void set_worker_stop(int value)
-{
-#ifdef _WIN32
-    InterlockedExchange(&worker_stop, value ? 1L : 0L);
-#else
-    atomic_store(&worker_stop, value ? 1 : 0);
-#endif
-}
-
-static int is_worker_stopped(void)
-{
-#ifdef _WIN32
-    return InterlockedCompareExchange(&worker_stop, 0L, 0L) != 0;
-#else
-    return atomic_load(&worker_stop) != 0;
-#endif
-}
-
 static uint64_t now_ms(void)
 {
 #ifdef _WIN32
@@ -225,16 +250,11 @@ static uint64_t now_ms(void)
 #endif
 }
 
-static void sleep_ms(uint64_t ms)
+static void note_activity(void)
 {
-#ifdef _WIN32
-    Sleep((DWORD)(ms > 0xFFFFFFFFULL ? 0xFFFFFFFFULL : ms));
-#else
-    struct timespec ts;
-    ts.tv_sec = (time_t)(ms / 1000ULL);
-    ts.tv_nsec = (long)((ms % 1000ULL) * 1000000ULL);
-    nanosleep(&ts, NULL);
-#endif
+    state_lock();
+    last_activity_ms = now_ms();
+    state_unlock();
 }
 
 static uint64_t hash_text(const char* s)
@@ -275,14 +295,54 @@ static void build_preferences_path(void)
     }
 }
 
+static int add_auto_kick(const char* server, const char* client, const char* nickname)
+{
+    TSGAutoKick** entry = &auto_kick_list;
+    while (*entry) {
+        if (!strcmp((*entry)->server, server) && !strcmp((*entry)->client, client)) return 0;
+        entry = &(*entry)->next;
+    }
+
+    *entry = calloc(1, sizeof(**entry));
+    if (!*entry) return 0;
+    snprintf((*entry)->server, sizeof((*entry)->server), "%s", server);
+    snprintf((*entry)->client, sizeof((*entry)->client), "%s", client);
+    snprintf((*entry)->nickname, sizeof((*entry)->nickname), "%.*s",
+             (int)strcspn(nickname, "\t\r\n"), nickname);
+    return 1;
+}
+
+static TSGChannelName** find_channel_name_rule(const char* server, uint64 channel)
+{
+    TSGChannelName** rule = &guarded_channel_names;
+    while (*rule && ((*rule)->channel != channel || strcmp((*rule)->server, server))) {
+        rule = &(*rule)->next;
+    }
+    return rule;
+}
+
+static int add_channel_name_rule(const char* server, uint64 channel, const char* name)
+{
+    TSGChannelName** rule = find_channel_name_rule(server, channel);
+    if (*rule || !channel || !*server || !*name || strlen(server) >= TSG_UID_MAX ||
+        strlen(name) >= TSG_CHANNEL_NAME_MAX || strpbrk(name, "\r\n")) return 0;
+
+    *rule = calloc(1, sizeof(**rule));
+    if (!*rule) return 0;
+    (*rule)->channel = channel;
+    snprintf((*rule)->server, sizeof((*rule)->server), "%s", server);
+    snprintf((*rule)->name, sizeof((*rule)->name), "%s", name);
+    return 1;
+}
+
 static void load_preferences(void)
 {
     FILE* f;
-    char line[128];
+    char line[2 * TSG_UID_MAX + TSG_CHANNEL_NAME_MAX + 32];
     char key[64];
     int value;
 
-    preferences = (TSGPreferences){1, 0, 0, 0, 0, 0, 0, 1};
+    preferences = (TSGPreferences){.anti_move = 1, .logging = 1};
     build_preferences_path();
     if (!preferences_path[0]) {
         return;
@@ -294,6 +354,28 @@ static void load_preferences(void)
     }
 
     while (fgets(line, sizeof(line), f)) {
+        if (!strncmp(line, "channel_name=", 13)) {
+            char* server = line + 13;
+            char* channel_text = strchr(server, '\t');
+            char* name = channel_text ? strchr(channel_text + 1, '\t') : NULL;
+            if (name) {
+                char* end;
+                uint64 channel;
+                *channel_text++ = '\0';
+                *name++ = '\0';
+                name[strcspn(name, "\r\n")] = '\0';
+                channel = (uint64)strtoull(channel_text, &end, 10);
+                if (!*end) add_channel_name_rule(server, channel, name);
+            }
+            continue;
+        }
+        if (!strncmp(line, "auto_kick=", 10)) {
+            char server[TSG_UID_MAX], client[TSG_UID_MAX], nickname[TSG_NICK_MAX];
+            if (sscanf(line + 10, "%127[^\t]\t%127[^\t]\t%127[^\r\n]", server, client, nickname) == 3) {
+                add_auto_kick(server, client, nickname);
+            }
+            continue;
+        }
         if (sscanf(line, "%63[^=]=%d", key, &value) != 2) {
             continue;
         }
@@ -306,6 +388,8 @@ static void load_preferences(void)
         else if (!strcmp(key, "anti_group_removal")) preferences.anti_group_removal = value;
         else if (!strcmp(key, "auto_close_host_message")) preferences.auto_close_host_message = value;
         else if (!strcmp(key, "logging")) preferences.logging = value;
+        else if (!strcmp(key, "kick_back")) preferences.kick_back = value;
+        else if (!strcmp(key, "kick_guard")) preferences.kick_guard = value;
     }
     fclose(f);
 }
@@ -313,6 +397,8 @@ static void load_preferences(void)
 static void save_preferences(void)
 {
     FILE* f;
+    const TSGAutoKick* entry;
+    const TSGChannelName* rule;
 
     if (!preferences_path[0]) {
         build_preferences_path();
@@ -334,6 +420,14 @@ static void save_preferences(void)
     fprintf(f, "anti_group_removal=%d\n", preferences.anti_group_removal);
     fprintf(f, "auto_close_host_message=%d\n", preferences.auto_close_host_message);
     fprintf(f, "logging=%d\n", preferences.logging);
+    fprintf(f, "kick_back=%d\n", preferences.kick_back);
+    fprintf(f, "kick_guard=%d\n", preferences.kick_guard);
+    for (entry = auto_kick_list; entry; entry = entry->next) {
+        fprintf(f, "auto_kick=%s\t%s\t%s\n", entry->server, entry->client, entry->nickname);
+    }
+    for (rule = guarded_channel_names; rule; rule = rule->next) {
+        fprintf(f, "channel_name=%s\t%llu\t%s\n", rule->server, (unsigned long long)rule->channel, rule->name);
+    }
     fclose(f);
 }
 
@@ -351,6 +445,8 @@ static void persist_state_options(const TSGServerState* st)
     preferences.anti_group_removal = st->anti_group_removal;
     preferences.auto_close_host_message = st->auto_close_host_message;
     preferences.logging = st->logging;
+    preferences.kick_back = st->kick_back;
+    preferences.kick_guard = st->kick_guard;
     save_preferences();
 }
 
@@ -383,6 +479,8 @@ static TSGServerState* state_for(uint64 schid)
         free_slot->anti_group_removal = preferences.anti_group_removal;
         free_slot->auto_close_host_message = preferences.auto_close_host_message;
         free_slot->logging = preferences.logging;
+        free_slot->kick_back = preferences.kick_back;
+        free_slot->kick_guard = preferences.kick_guard;
         found = free_slot;
     }
     state_unlock();
@@ -426,7 +524,7 @@ static void tsg_print(uint64 schid, const char* fmt, ...)
     vsnprintf(body, sizeof(body), fmt, ap);
     va_end(ap);
 
-    snprintf(msg, sizeof(msg), "[color=#ffffff][b][TSGuard][/b][/color] %s", body);
+    snprintf(msg, sizeof(msg), "[b][TSGuard][/b] %s", body);
     if (ts3Functions.printMessage) {
         ts3Functions.printMessage(schid, msg, PLUGIN_MESSAGE_TARGET_SERVER);
     } else if (ts3Functions.printMessageToCurrentTab) {
@@ -442,7 +540,7 @@ static int get_self_id(uint64 schid, anyID* out)
     if (!out) {
         return 0;
     }
-    if (ts3Functions.getClientID && ts3Functions.getClientID(schid, &id) == 0) {
+    if (ts3Functions.getClientID && ts3Functions.getClientID(schid, &id) == 0 && id != 0) {
         *out = id;
         if (st) {
             st->self_id = id;
@@ -467,6 +565,112 @@ static uint64 get_self_channel(uint64 schid)
         return 0;
     }
     return channel;
+}
+
+static char* get_server_uid(uint64 schid)
+{
+    char* uid = NULL;
+    if (!ts3Functions.freeMemory || !ts3Functions.getServerVariableAsString ||
+        ts3Functions.getServerVariableAsString(schid, VIRTUALSERVER_UNIQUE_IDENTIFIER, &uid) != 0) {
+        return NULL;
+    }
+    return uid;
+}
+
+static int server_matches_uid(uint64 schid, const char* expected_uid)
+{
+    char* uid = get_server_uid(schid);
+    int matches;
+    if (!uid) return 0;
+    matches = !strcmp(uid, expected_uid);
+    ts3Functions.freeMemory(uid);
+    return matches;
+}
+
+static void request_auto_kick(uint64 schid, anyID client, const char* nickname)
+{
+    unsigned int err;
+    if (!ts3Functions.requestClientKickFromServer) return;
+    err = ts3Functions.requestClientKickFromServer(schid, client, TSG_KICK_REASON, NULL);
+    if (err != 0) {
+        tsg_print(schid, "Auto-kick for %s failed (error %u).", nickname, err);
+    }
+}
+
+static void auto_kick_on_entry(uint64 schid, anyID client)
+{
+    const TSGAutoKick* entry;
+    char* server;
+    char* uid = NULL;
+    anyID me;
+
+    if (!auto_kick_list || !ts3Functions.getClientVariableAsString ||
+        !get_self_id(schid, &me) || client == me) return;
+    server = get_server_uid(schid);
+    if (!server) return;
+
+    if (ts3Functions.getClientVariableAsString(schid, client, CLIENT_UNIQUE_IDENTIFIER, &uid) == 0 && uid) {
+        for (entry = auto_kick_list; entry; entry = entry->next) {
+            if (!strcmp(entry->server, server) && !strcmp(entry->client, uid)) {
+                request_auto_kick(schid, client, entry->nickname);
+                break;
+            }
+        }
+        ts3Functions.freeMemory(uid);
+    }
+    ts3Functions.freeMemory(server);
+}
+
+static void add_auto_kick_target(uint64 schid, anyID client)
+{
+    char* server;
+    char* uid = NULL;
+    char* nickname = NULL;
+    anyID me;
+
+    if (!client || !get_self_id(schid, &me) || client == me ||
+        !ts3Functions.getClientVariableAsString) return;
+    server = get_server_uid(schid);
+    if (!server) return;
+
+    if (ts3Functions.getClientVariableAsString(schid, client, CLIENT_UNIQUE_IDENTIFIER, &uid) == 0 &&
+        uid && *uid && strlen(uid) < TSG_UID_MAX && *server && strlen(server) < TSG_UID_MAX) {
+        ts3Functions.getClientVariableAsString(schid, client, CLIENT_NICKNAME, &nickname);
+        if (add_auto_kick(server, uid, nickname && *nickname ? nickname : uid)) {
+            save_preferences();
+            tsg_print(schid, "Added %s to auto-kick on this server.", nickname && *nickname ? nickname : uid);
+            request_auto_kick(schid, client, nickname && *nickname ? nickname : uid);
+        } else {
+            tsg_print(schid, "No new auto-kick entry was added.");
+        }
+    }
+    if (nickname) ts3Functions.freeMemory(nickname);
+    if (uid) ts3Functions.freeMemory(uid);
+    ts3Functions.freeMemory(server);
+}
+
+static void toggle_channel_name(uint64 schid, uint64 channel)
+{
+    char* server = get_server_uid(schid);
+    char* name = NULL;
+    TSGChannelName** rule;
+    if (!server) return;
+
+    rule = find_channel_name_rule(server, channel);
+    if (*rule) {
+        TSGChannelName* removed = *rule;
+        *rule = removed->next;
+        save_preferences();
+        tsg_print(schid, "Stopped guarding the channel name %s.", removed->name);
+        free(removed);
+    } else if (ts3Functions.getChannelVariableAsString &&
+               ts3Functions.getChannelVariableAsString(schid, channel, CHANNEL_NAME, &name) == 0 &&
+               name && add_channel_name_rule(server, channel, name)) {
+        save_preferences();
+        tsg_print(schid, "Guarding the channel name %s.", name);
+    }
+    if (name) ts3Functions.freeMemory(name);
+    ts3Functions.freeMemory(server);
 }
 
 static uint64 get_self_dbid(uint64 schid)
@@ -501,25 +705,11 @@ static int guard_allow_window(uint64_t* window_start, unsigned int* actions,
     return 1;
 }
 
-static int move_guard_allow(TSGServerState* st)
-{
-    if (!st) return 0;
-    return guard_allow_window(&st->guard_window_start_ms, &st->guard_actions,
-                              TSG_GUARD_WINDOW_MS, TSG_GUARD_MAX_ACTIONS);
-}
-
 static int group_guard_allow(TSGServerState* st)
 {
     if (!st) return 0;
     return guard_allow_window(&st->group_guard_window_start_ms, &st->group_guard_actions,
                               TSG_GUARD_WINDOW_MS, TSG_GUARD_MAX_ACTIONS);
-}
-
-static int reconnect_guard_allow(TSGServerState* st)
-{
-    if (!st) return 0;
-    return guard_allow_window(&st->reconnect_guard_window_start_ms, &st->reconnect_guard_actions,
-                              TSG_RECONNECT_GUARD_WINDOW_MS, TSG_RECONNECT_GUARD_MAX_ACTIONS);
 }
 
 static int move_self(uint64 schid, uint64 channel, const char* password, const char* why)
@@ -532,18 +722,10 @@ static int move_self(uint64 schid, uint64 channel, const char* password, const c
         return 0;
     }
 
-    if (!move_guard_allow(st)) {
-        tsg_print(schid, "%s stopped: safety limiter hit (%u actions / %llu ms).", why,
-                 TSG_GUARD_MAX_ACTIONS, (unsigned long long)TSG_GUARD_WINDOW_MS);
-        return 0;
-    }
-
-    st->suppress_self_move_events++;
+    st->requested_channel = channel;
     err = ts3Functions.requestClientMove(schid, me, channel, password ? password : "", NULL);
     if (err != 0) {
-        if (st->suppress_self_move_events > 0) {
-            st->suppress_self_move_events--;
-        }
+        st->requested_channel = 0;
         tsg_log(schid, LogLevel_WARNING, "%s request failed immediately (error %u)", why, err);
         tsg_print(schid, "%s request failed (error %u).", why, err);
         return 0;
@@ -600,10 +782,10 @@ static void print_status(uint64 schid)
     }
 
     tsg_print(schid,
-             "[color=#00d26a][b]STATUS[/b]  AntiMove/AntiKick=%s | ServerKick=%s | TempBan=%s | EchoBack=%s | AutoAway=%s | GroupGuard=%s | HostMessage=%s | Follow=%u[/color]",
+             "[b]STATUS[/b]  AntiMove/AntiKick=%s | ServerKick=%s | TempBan=%s | EchoBack=%s | AutoAway=%s | GroupGuard=%s | HostMessage=%s | KickBack=%s | KickGuard=%s | Follow=%u",
              onoff(st->anti_move), onoff(st->anti_server_kick), onoff(st->anti_temp_ban),
              onoff(st->echo_back), onoff(st->auto_away), onoff(st->anti_group_removal),
-             onoff(st->auto_close_host_message), (unsigned int)st->follow_client);
+             onoff(st->auto_close_host_message), onoff(st->kick_back), onoff(st->kick_guard), (unsigned int)st->follow_client);
 }
 
 static void print_help(uint64 schid)
@@ -611,32 +793,7 @@ static void print_help(uint64 schid)
     tsg_print(schid,
              "Commands: /tsg status | /tsg antimove [on|off|toggle] | /tsg serverkick [...] | /tsg tempban [...] | "
              "/tsg echo [...] | /tsg autoaway [...] | /tsg groups [...] | /tsg hostmessage [...] | /tsg logging [...] | "
-             "/tsg back [channelPassword] | /tsg follow <clientID|off> | /tsg help");
-}
-
-static void set_status_item(int id, int value)
-{
-    if (!pluginID || !ts3Functions.setPluginMenuEnabled) {
-        return;
-    }
-    ts3Functions.setPluginMenuEnabled(pluginID, id, value ? 1 : 0);
-}
-
-static void refresh_menu_status(uint64 schid)
-{
-    TSGServerState* st = state_for(schid);
-    if (!st || !pluginID || !ts3Functions.setPluginMenuEnabled) {
-        return;
-    }
-
-    ts3Functions.setPluginMenuEnabled(pluginID, TSG_MENU_STATUS_HEADER, 0);
-    set_status_item(TSG_MENU_STATUS_ANTIMOVE, st->anti_move);
-    set_status_item(TSG_MENU_STATUS_SERVER_KICK, st->anti_server_kick);
-    set_status_item(TSG_MENU_STATUS_TEMP_BAN, st->anti_temp_ban);
-    set_status_item(TSG_MENU_STATUS_ECHO, st->echo_back);
-    set_status_item(TSG_MENU_STATUS_AUTO_AWAY, st->auto_away);
-    set_status_item(TSG_MENU_STATUS_GROUP_GUARD, st->anti_group_removal);
-    set_status_item(TSG_MENU_STATUS_HOST_MESSAGE, st->auto_close_host_message);
+             "/tsg kickback [...] | /tsg kickguard [...] | /tsg back [channelPassword] | /tsg follow <clientID|off> | /tsg help");
 }
 
 static void capture_group_state(uint64 schid, TSGServerState* st)
@@ -671,13 +828,64 @@ static void capture_group_state(uint64 schid, TSGServerState* st)
     }
 }
 
-static void capture_connection_snapshot(uint64 schid, TSGServerState* st)
+/* The SDK exposes bookmark names and UUIDs, but not their server addresses.
+   Only select a unique, case-insensitive name matching the connection host. */
+static void find_and_free_bookmark(struct PluginBookmarkList* list, const char* host,
+                                   char* uuid, size_t uuid_size, unsigned int* matches)
+{
+    int i;
+    if (!list) return;
+    for (i = 0; i < list->itemcount; ++i) {
+        struct PluginBookmarkItem* item = &list->items[i];
+        if (item->isFolder) {
+            find_and_free_bookmark(item->folder, host, uuid, uuid_size, matches);
+        } else {
+            if (item->name && item->uuid && item->uuid[0] &&
+                !strcasecmp(item->name, host)) {
+                ++*matches;
+                snprintf(uuid, uuid_size, "%s", item->uuid);
+            }
+            if (item->uuid) ts3Functions.freeMemory(item->uuid);
+        }
+        if (item->name) ts3Functions.freeMemory(item->name);
+    }
+    ts3Functions.freeMemory(list);
+}
+
+static void capture_reconnect_bookmark(TSGServerState* st)
+{
+    struct PluginBookmarkList* list = NULL;
+    unsigned int matches = 0;
+    char uuid[TSG_CONNECT_MAX] = {0};
+    if (!st->host[0] || !ts3Functions.getBookmarkList || !ts3Functions.freeMemory ||
+        !ts3Functions.guiConnectBookmark) return;
+    if (ts3Functions.getBookmarkList(&list) != 0 || !list) return;
+    find_and_free_bookmark(list, st->host, uuid, sizeof(uuid), &matches);
+    snprintf(st->bookmark_uuid, sizeof(st->bookmark_uuid), "%s", matches == 1 ? uuid : "");
+}
+
+static void capture_channel(uint64 schid, TSGServerState* st, uint64 channel)
+{
+    char path[TSG_CONNECT_MAX] = {0};
+    char password[TSG_CONNECT_MAX] = {0};
+    if (channel && ts3Functions.getChannelConnectInfo &&
+        ts3Functions.getChannelConnectInfo(schid, channel, path, password, sizeof(path)) == 0) {
+        snprintf(st->channel_path, sizeof(st->channel_path), "%s", path);
+        snprintf(st->channel_password, sizeof(st->channel_password), "%s", password);
+    } else if (channel != st->channel_id) {
+        st->channel_path[0] = '\0';
+        st->channel_password[0] = '\0';
+    }
+    st->channel_id = channel;
+}
+
+static void capture_connection_snapshot(uint64 schid, TSGServerState* st, uint64 channel)
 {
     char* nick = NULL;
+    char* uid;
     char host[TSG_CONNECT_MAX] = {0};
     char server_pw[TSG_CONNECT_MAX] = {0};
     unsigned short port = 0;
-    uint64 channel;
 
     if (!st) {
         return;
@@ -689,6 +897,11 @@ static void capture_connection_snapshot(uint64 schid, TSGServerState* st)
         snprintf(st->server_password, sizeof(st->server_password), "%s", server_pw);
         st->port = port;
     }
+    uid = get_server_uid(schid);
+    if (uid) {
+        snprintf(st->server_uid, sizeof(st->server_uid), "%s", uid);
+        ts3Functions.freeMemory(uid);
+    }
 
     if (ts3Functions.getClientSelfVariableAsString &&
         ts3Functions.getClientSelfVariableAsString(schid, CLIENT_NICKNAME, &nick) == 0 && nick) {
@@ -698,17 +911,11 @@ static void capture_connection_snapshot(uint64 schid, TSGServerState* st)
         }
     }
 
-    channel = get_self_channel(schid);
-    if (channel && ts3Functions.getChannelConnectInfo) {
-        char path[TSG_CONNECT_MAX] = {0};
-        char channel_pw[TSG_CONNECT_MAX] = {0};
-        if (ts3Functions.getChannelConnectInfo(schid, channel, path, channel_pw, sizeof(path)) == 0) {
-            snprintf(st->channel_path, sizeof(st->channel_path), "%s", path);
-            snprintf(st->channel_password, sizeof(st->channel_password), "%s", channel_pw);
-        }
-    }
+    if (!channel) channel = get_self_channel(schid);
+    if (channel) capture_channel(schid, st, channel);
 
     capture_group_state(schid, st);
+    capture_reconnect_bookmark(st);
 }
 
 static void make_server_address(const TSGServerState* st, char* out, size_t out_sz)
@@ -730,32 +937,26 @@ static void make_server_address(const TSGServerState* st, char* out, size_t out_
     }
 }
 
-static void schedule_reconnect(uint64 schid, TSGServerState* st, int kind, uint64 delay_seconds, uint64 ban_seconds)
+static void schedule_reconnect(uint64 schid, TSGServerState* st, int kind, uint64 delay_seconds,
+                               uint64 kicked_channel, const char* kicker)
 {
     if (!st) {
         return;
     }
 
-    capture_connection_snapshot(schid, st);
+    capture_connection_snapshot(schid, st, kicked_channel);
     if (!st->host[0]) {
         tsg_log(schid, LogLevel_WARNING, "Reconnect not scheduled: server connection info unavailable.");
-        return;
-    }
-
-    if (!reconnect_guard_allow(st)) {
-        tsg_print(schid, "Auto reconnect stopped: safety limiter hit (%u reconnects / %llu sec).",
-                 TSG_RECONNECT_GUARD_MAX_ACTIONS,
-                 (unsigned long long)(TSG_RECONNECT_GUARD_WINDOW_MS / 1000ULL));
         return;
     }
 
     state_lock();
     st->reconnect_pending = 1;
     st->reconnect_kind = kind;
-    st->reconnect_at_ms = kind == TSG_RECONNECT_SERVER_KICK
-                              ? now_ms() + 4000ULL
-                              : now_ms() + delay_seconds * 1000ULL;
-    st->reconnect_ban_seconds = ban_seconds;
+    st->reconnect_at_ms = now_ms() + delay_seconds * 1000ULL;
+    snprintf(st->reconnect_kicker, sizeof(st->reconnect_kicker), "%s", kicker ? kicker : "");
+    st->restore_channel_until_ms = 0;
+    st->kick_back_until_ms = 0;
     state_unlock();
 
     if (kind == TSG_RECONNECT_TEMP_BAN) {
@@ -786,199 +987,21 @@ static void inherit_state(uint64 old_schid, uint64 new_schid)
         newst->anti_group_removal = oldst->anti_group_removal;
         newst->auto_close_host_message = oldst->auto_close_host_message;
         newst->logging = oldst->logging;
+        newst->kick_back = oldst->kick_back;
+        newst->kick_guard = oldst->kick_guard;
+        snprintf(newst->bookmark_uuid, sizeof(newst->bookmark_uuid), "%s", oldst->bookmark_uuid);
         newst->last_channel = oldst->last_channel;
         snprintf(newst->host, sizeof(newst->host), "%s", oldst->host);
         newst->port = oldst->port;
         snprintf(newst->server_password, sizeof(newst->server_password), "%s", oldst->server_password);
         snprintf(newst->nickname, sizeof(newst->nickname), "%s", oldst->nickname);
-        snprintf(newst->channel_path, sizeof(newst->channel_path), "%s", oldst->channel_path);
-        snprintf(newst->channel_password, sizeof(newst->channel_password), "%s", oldst->channel_password);
-    }
-    state_unlock();
-}
-
-static TSGReconnectTask take_reconnect_task(uint64 schid, int kind)
-{
-    TSGReconnectTask task;
-    TSGServerState* st;
-
-    memset(&task, 0, sizeof(task));
-    state_lock();
-    st = find_state_unlocked(schid);
-    if (st && st->reconnect_pending && st->reconnect_kind == kind) {
-        st->reconnect_pending = 0;
-        task.valid = 1;
-        task.old_schid = st->schid;
-        task.kind = st->reconnect_kind;
-        make_server_address(st, task.address, sizeof(task.address));
-        snprintf(task.server_password, sizeof(task.server_password), "%s", st->server_password);
-        snprintf(task.nickname, sizeof(task.nickname), "%s", st->nickname);
-        snprintf(task.channel_path, sizeof(task.channel_path), "%s", st->channel_path);
-        snprintf(task.channel_password, sizeof(task.channel_password), "%s", st->channel_password);
-    }
-    state_unlock();
-    return task;
-}
-
-#ifdef _WIN32
-typedef struct {
-    DWORD pid;
-    int closed;
-} TSGWindowCloseContext;
-
-static BOOL CALLBACK close_owned_dialog(HWND hwnd, LPARAM lparam)
-{
-    TSGWindowCloseContext* ctx = (TSGWindowCloseContext*)lparam;
-    DWORD pid = 0;
-    HWND owner;
-
-    if (!ctx || !IsWindowVisible(hwnd)) {
-        return TRUE;
-    }
-
-    GetWindowThreadProcessId(hwnd, &pid);
-    if (pid != ctx->pid) {
-        return TRUE;
-    }
-
-    owner = GetWindow(hwnd, GW_OWNER);
-    if (!owner) {
-        return TRUE;
-    }
-
-    PostMessage(hwnd, WM_CLOSE, 0, 0);
-    ctx->closed = 1;
-    return FALSE;
-}
-#endif
-
-static int dismiss_host_message_popup(void)
-{
-#ifdef _WIN32
-    TSGWindowCloseContext ctx;
-    ctx.pid = GetCurrentProcessId();
-    ctx.closed = 0;
-    EnumWindows(close_owned_dialog, (LPARAM)&ctx);
-    return ctx.closed;
-#elif defined(TSG_HAVE_X11)
-    Display* display;
-    Window focus = None;
-    int revert_to = 0;
-    Atom pid_atom;
-    Atom state_atom;
-    Atom modal_atom;
-    Atom wm_protocols;
-    Atom wm_delete;
-    Atom actual_type = None;
-    int actual_format = 0;
-    unsigned long item_count = 0;
-    unsigned long bytes_after = 0;
-    unsigned char* data = NULL;
-    int is_modal = 0;
-    int same_process = 0;
-    unsigned long i;
-    XEvent event;
-
-    display = XOpenDisplay(NULL);
-    if (!display) {
-        return 0;
-    }
-
-    XGetInputFocus(display, &focus, &revert_to);
-    if (focus == None || focus == PointerRoot) {
-        XCloseDisplay(display);
-        return 0;
-    }
-
-    pid_atom = XInternAtom(display, "_NET_WM_PID", False);
-    if (XGetWindowProperty(display, focus, pid_atom, 0, 1, False, XA_CARDINAL,
-                           &actual_type, &actual_format, &item_count, &bytes_after, &data) == Success &&
-        data && item_count == 1) {
-        same_process = (*(unsigned long*)data == (unsigned long)getpid());
-    }
-    if (data) {
-        XFree(data);
-        data = NULL;
-    }
-    if (!same_process) {
-        XCloseDisplay(display);
-        return 0;
-    }
-
-    state_atom = XInternAtom(display, "_NET_WM_STATE", False);
-    modal_atom = XInternAtom(display, "_NET_WM_STATE_MODAL", False);
-    if (XGetWindowProperty(display, focus, state_atom, 0, 64, False, XA_ATOM,
-                           &actual_type, &actual_format, &item_count, &bytes_after, &data) == Success &&
-        data) {
-        Atom* atoms = (Atom*)data;
-        for (i = 0; i < item_count; ++i) {
-            if (atoms[i] == modal_atom) {
-                is_modal = 1;
-                break;
-            }
+        if (!newst->channel_id) {
+            newst->channel_id = oldst->channel_id;
+            snprintf(newst->channel_path, sizeof(newst->channel_path), "%s", oldst->channel_path);
+            snprintf(newst->channel_password, sizeof(newst->channel_password), "%s", oldst->channel_password);
         }
     }
-    if (data) {
-        XFree(data);
-        data = NULL;
-    }
-    if (!is_modal) {
-        XCloseDisplay(display);
-        return 0;
-    }
-
-    wm_protocols = XInternAtom(display, "WM_PROTOCOLS", False);
-    wm_delete = XInternAtom(display, "WM_DELETE_WINDOW", False);
-    memset(&event, 0, sizeof(event));
-    event.xclient.type = ClientMessage;
-    event.xclient.window = focus;
-    event.xclient.message_type = wm_protocols;
-    event.xclient.format = 32;
-    event.xclient.data.l[0] = (long)wm_delete;
-    event.xclient.data.l[1] = CurrentTime;
-    XSendEvent(display, focus, False, NoEventMask, &event);
-    XFlush(display);
-    XCloseDisplay(display);
-    return 1;
-#else
-    return 0;
-#endif
-}
-
-static void schedule_host_message_close(uint64 schid, TSGServerState* st)
-{
-    int mode = HostMessageMode_NONE;
-
-    if (!st || !st->auto_close_host_message || !ts3Functions.getServerVariableAsInt) {
-        return;
-    }
-    if (ts3Functions.getServerVariableAsInt(schid, VIRTUALSERVER_HOSTMESSAGE_MODE, &mode) != 0 ||
-        mode != HostMessageMode_MODAL) {
-        return;
-    }
-
-    state_lock();
-    st->host_message_close_pending = 1;
-    st->host_message_close_at_ms = now_ms() + TSG_HOST_MESSAGE_CLOSE_DELAY_MS;
     state_unlock();
-}
-
-static void worker_host_message(uint64 schid)
-{
-    TSGServerState* st;
-    int close_now = 0;
-
-    state_lock();
-    st = find_state_unlocked(schid);
-    if (st && st->host_message_close_pending && now_ms() >= st->host_message_close_at_ms) {
-        st->host_message_close_pending = 0;
-        close_now = 1;
-    }
-    state_unlock();
-
-    if (close_now) {
-        dismiss_host_message_popup();
-    }
 }
 
 static int should_suppress_echo(TSGServerState* st, anyID peer, uint64_t hash, int is_poke)
@@ -1015,27 +1038,26 @@ static void remember_echo(TSGServerState* st, anyID peer, uint64_t hash, int is_
     }
 }
 
-static void set_auto_away_state(uint64 schid, int away)
+static int set_auto_away_state(uint64 schid, int away)
 {
-    if (!ts3Functions.setClientSelfVariableAsInt || !ts3Functions.flushClientSelfUpdates) {
-        return;
+    if (!ts3Functions.setClientSelfVariableAsInt || !ts3Functions.flushClientSelfUpdates ||
+        ts3Functions.setClientSelfVariableAsInt(schid, CLIENT_AWAY, away ? AWAY_ZZZ : AWAY_NONE) != 0) {
+        return 0;
     }
 
-    ts3Functions.setClientSelfVariableAsInt(schid, CLIENT_AWAY, away ? AWAY_ZZZ : AWAY_NONE);
     if (ts3Functions.setClientSelfVariableAsString) {
         ts3Functions.setClientSelfVariableAsString(schid, CLIENT_AWAY_MESSAGE,
                                                     away ? "Auto Away - inactive for 5 minutes" : "");
     }
-    ts3Functions.flushClientSelfUpdates(schid, NULL);
+    return ts3Functions.flushClientSelfUpdates(schid, NULL) == 0;
 }
 
-static void worker_auto_away(uint64 schid)
+static void update_auto_away(uint64 schid, int idle)
 {
     TSGServerState* st;
     int enabled;
     int owned;
     anyID me;
-    uint64 idle = 0;
     int current_away = AWAY_NONE;
     int conn = STATUS_DISCONNECTED;
 
@@ -1049,47 +1071,26 @@ static void worker_auto_away(uint64 schid)
     owned = st->auto_away_owned;
     state_unlock();
 
-    if (!enabled) {
-        if (owned) {
-            set_auto_away_state(schid, 0);
-            state_lock();
-            st = find_state_unlocked(schid);
-            if (st) st->auto_away_owned = 0;
-            state_unlock();
-        }
+    if ((!enabled && !owned) || !ts3Functions.getConnectionStatus ||
+        ts3Functions.getConnectionStatus(schid, &conn) != 0 || conn != STATUS_CONNECTION_ESTABLISHED) {
+        return;
+    }
+    if ((!ts3Functions.getClientSelfVariableAsInt ||
+         ts3Functions.getClientSelfVariableAsInt(schid, CLIENT_AWAY, &current_away) != 0) &&
+        (!ts3Functions.getClientVariableAsInt || !get_self_id(schid, &me) ||
+         ts3Functions.getClientVariableAsInt(schid, me, CLIENT_AWAY, &current_away) != 0)) {
         return;
     }
 
-    if (!ts3Functions.getConnectionStatus || ts3Functions.getConnectionStatus(schid, &conn) != 0 ||
-        conn != STATUS_CONNECTION_ESTABLISHED) {
-        return;
+    if (enabled && idle && current_away == AWAY_NONE) {
+        owned = set_auto_away_state(schid, 1);
+    } else if (owned && (!enabled || !idle || current_away == AWAY_NONE)) {
+        owned = current_away != AWAY_NONE && !set_auto_away_state(schid, 0);
     }
-    if (!get_self_id(schid, &me) || !ts3Functions.getClientVariableAsUInt64 ||
-        ts3Functions.getClientVariableAsUInt64(schid, me, CLIENT_IDLE_TIME, &idle) != 0) {
-        return;
-    }
-    if (ts3Functions.getClientSelfVariableAsInt) {
-        ts3Functions.getClientSelfVariableAsInt(schid, CLIENT_AWAY, &current_away);
-    }
-
-    if (idle >= TSG_AUTO_AWAY_SECONDS && current_away == AWAY_NONE) {
-        set_auto_away_state(schid, 1);
-        state_lock();
-        st = find_state_unlocked(schid);
-        if (st) st->auto_away_owned = 1;
-        state_unlock();
-    } else if (idle < TSG_AUTO_AWAY_SECONDS && owned && current_away != AWAY_NONE) {
-        set_auto_away_state(schid, 0);
-        state_lock();
-        st = find_state_unlocked(schid);
-        if (st) st->auto_away_owned = 0;
-        state_unlock();
-    } else if (owned && current_away == AWAY_NONE) {
-        state_lock();
-        st = find_state_unlocked(schid);
-        if (st) st->auto_away_owned = 0;
-        state_unlock();
-    }
+    state_lock();
+    st = find_state_unlocked(schid);
+    if (st) st->auto_away_owned = owned;
+    state_unlock();
 }
 
 static TSGReconnectTask pop_reconnect_task(uint64_t now)
@@ -1109,9 +1110,13 @@ static TSGReconnectTask pop_reconnect_task(uint64_t now)
         task.valid = 1;
         task.old_schid = st->schid;
         task.kind = st->reconnect_kind;
+        snprintf(task.bookmark_uuid, sizeof(task.bookmark_uuid), "%s", st->bookmark_uuid);
+        snprintf(task.server_uid, sizeof(task.server_uid), "%s", st->server_uid);
+        if (st->kick_back) snprintf(task.kicker, sizeof(task.kicker), "%s", st->reconnect_kicker);
         make_server_address(st, task.address, sizeof(task.address));
         snprintf(task.server_password, sizeof(task.server_password), "%s", st->server_password);
         snprintf(task.nickname, sizeof(task.nickname), "%s", st->nickname);
+        task.channel_id = st->channel_id;
         snprintf(task.channel_path, sizeof(task.channel_path), "%s", st->channel_path);
         snprintf(task.channel_password, sizeof(task.channel_password), "%s", st->channel_password);
         break;
@@ -1125,11 +1130,40 @@ static void run_reconnect_task(const TSGReconnectTask* task)
     uint64 new_schid = 0;
     unsigned int err;
 
-    if (!task || !task->valid || !task->address[0] || !ts3Functions.guiConnect) {
+    if (!task || !task->valid || !task->address[0]) {
         return;
     }
 
-    err = ts3Functions.guiConnect(
+    /* Disconnect callbacks can run before the client finishes teardown. Keep
+       the task pending until the handler is ready, and never connect reentrantly
+       from the disconnect callback. */
+    if (ts3Functions.getConnectionStatus) {
+        int status = STATUS_DISCONNECTED;
+        if (ts3Functions.getConnectionStatus(task->old_schid, &status) == 0 &&
+            status != STATUS_DISCONNECTED) {
+            TSGServerState* st;
+            state_lock();
+            st = find_state_unlocked(task->old_schid);
+            if (st && !st->reconnect_pending) {
+                st->reconnect_pending = 1;
+                st->reconnect_at_ms = now_ms() + TSG_RECONNECT_RETRY_MS;
+            }
+            state_unlock();
+            return;
+        }
+    }
+
+    if (task->bookmark_uuid[0]) {
+        if (!ts3Functions.guiConnectBookmark) return;
+        tsg_ui_keep_reconnect_in_background();
+        err = ts3Functions.guiConnectBookmark(PLUGIN_CONNECT_TAB_NEW_IF_CURRENT_CONNECTED,
+                                              task->bookmark_uuid, &new_schid);
+    } else {
+        if (!ts3Functions.guiConnect) return;
+        tsg_ui_keep_reconnect_in_background();
+        tsg_log(task->old_schid, LogLevel_WARNING,
+                "No unique bookmark named after the server host; using default connection settings.");
+        err = ts3Functions.guiConnect(
         PLUGIN_CONNECT_TAB_NEW_IF_CURRENT_CONNECTED,
         "TSGuard reconnect",
         task->address,
@@ -1139,84 +1173,129 @@ static void run_reconnect_task(const TSGReconnectTask* task)
         task->channel_password,
         "", "", "", "", "", "", "",
         &new_schid);
+    }
 
     if (err != 0) {
         tsg_log(task->old_schid, LogLevel_WARNING, "Auto reconnect failed (error %u).", err);
         if (ts3Functions.printMessageToCurrentTab) {
-            ts3Functions.printMessageToCurrentTab("[color=#ffffff][b][TSGuard][/b][/color] Auto reconnect failed. Use your normal bookmark/connect action if this server uses a non-default identity/profile.");
+            ts3Functions.printMessageToCurrentTab("[b][TSGuard][/b] Auto reconnect failed. Use your normal bookmark/connect action if this server uses a non-default identity/profile.");
         }
         return;
     }
 
-    if (new_schid) {
-        inherit_state(task->old_schid, new_schid);
-    }
-    tsg_log(new_schid ? new_schid : task->old_schid, LogLevel_INFO,
-           "Auto reconnect requested after %s.",
-           task->kind == TSG_RECONNECT_TEMP_BAN ? "temporary ban expiry" : "server kick");
-}
-
-#ifdef _WIN32
-static DWORD WINAPI worker_main(LPVOID unused)
-#else
-static void* worker_main(void* unused)
-#endif
-{
-    (void)unused;
-    while (!is_worker_stopped()) {
-        uint64 schids[TSG_MAX_SERVERS];
-        size_t count = 0;
-        size_t i;
-        TSGReconnectTask task;
-
+    {
+        TSGServerState* st;
+        if (new_schid) inherit_state(task->old_schid, new_schid);
         state_lock();
-        for (i = 0; i < TSG_MAX_SERVERS; ++i) {
-            if (states[i].used && states[i].schid) {
-                schids[count++] = states[i].schid;
-            }
+        st = find_state_unlocked(new_schid ? new_schid : task->old_schid);
+        if (st) {
+            st->restore_channel = task->channel_id;
+            snprintf(st->restore_password, sizeof(st->restore_password), "%s", task->channel_password);
+            snprintf(st->restore_server_uid, sizeof(st->restore_server_uid), "%s", task->server_uid);
+            st->restore_channel_until_ms = now_ms() + TSG_RESTORE_CHANNEL_TIMEOUT_MS;
+            snprintf(st->kick_back_target, sizeof(st->kick_back_target), "%s", task->kicker);
+            st->kick_back_until_ms = task->kicker[0] && task->server_uid[0] ? st->restore_channel_until_ms : 0;
         }
         state_unlock();
-
-        for (i = 0; i < count; ++i) {
-            worker_auto_away(schids[i]);
-            worker_host_message(schids[i]);
-        }
-
-        task = pop_reconnect_task(now_ms());
-        if (task.valid) {
-            run_reconnect_task(&task);
-        }
-
-        sleep_ms(TSG_WORKER_SLEEP_MS);
     }
-#ifdef _WIN32
-    return 0;
-#else
-    return NULL;
-#endif
+    tsg_log(new_schid ? new_schid : task->old_schid, LogLevel_INFO,
+           "Auto reconnect requested after %s via %s.",
+           task->kind == TSG_RECONNECT_TEMP_BAN ? "temporary ban expiry" : "server kick",
+           task->bookmark_uuid[0] ? "saved bookmark" : "generic connection");
 }
 
-static int start_worker_thread(void)
+static void restore_reconnect_channel(uint64 schid, uint64_t now)
 {
-#ifdef _WIN32
-    worker_thread = CreateThread(NULL, 0, worker_main, NULL, 0, NULL);
-    return worker_thread != NULL;
-#else
-    return pthread_create(&worker_thread, NULL, worker_main, NULL) == 0;
-#endif
+    TSGServerState* st;
+    uint64 channel = 0;
+    int pending = 0;
+    uint64 current = 0;
+    char password[TSG_CONNECT_MAX];
+    char expected_uid[TSG_UID_MAX];
+    char kicker[TSG_UID_MAX];
+    int status;
+
+    state_lock();
+    st = find_state_unlocked(schid);
+    if (st && st->restore_channel_until_ms) {
+        if (now >= st->restore_channel_until_ms) st->restore_channel_until_ms = 0;
+        else {
+            pending = 1;
+            channel = st->restore_channel;
+        }
+    }
+    state_unlock();
+
+    if (!pending || !ts3Functions.getConnectionStatus ||
+        ts3Functions.getConnectionStatus(schid, &status) != 0 || status != STATUS_CONNECTION_ESTABLISHED ||
+        (channel && !(current = get_self_channel(schid)))) return;
+
+    state_lock();
+    snprintf(password, sizeof(password), "%s", st->restore_password);
+    snprintf(expected_uid, sizeof(expected_uid), "%s", st->restore_server_uid);
+    snprintf(kicker, sizeof(kicker), "%s", st->kick_back_until_ms > now && st->kick_back ? st->kick_back_target : "");
+    st->restore_channel_until_ms = 0;
+    state_unlock();
+
+    if (expected_uid[0] && !server_matches_uid(schid, expected_uid)) return;
+    if (channel && current != channel) move_self(schid, channel, password, "Restore channel after reconnect");
+    if (kicker[0] && ts3Functions.requestClientIDs) {
+        ts3Functions.requestClientIDs(schid, kicker, NULL);
+    }
 }
 
-static void join_worker_thread(void)
+static int auto_close_host_message(void)
 {
-#ifdef _WIN32
-    if (worker_thread) {
-        WaitForSingleObject(worker_thread, INFINITE);
-        CloseHandle(worker_thread);
-        worker_thread = NULL;
+    size_t i;
+    uint64_t now;
+    int enabled = 0;
+
+    state_lock();
+    now = now_ms();
+    for (i = 0; i < TSG_MAX_SERVERS; ++i) {
+        const TSGServerState* st = &states[i];
+        if (st->used && st->auto_close_host_message && st->host_message_close_until_ms >= now &&
+            st->host_message_close_until_ms) {
+            enabled = 1;
+            break;
+        }
     }
-#else
-    pthread_join(worker_thread, NULL);
-#endif
+    state_unlock();
+    return enabled;
+}
+
+static void ui_tick(void)
+{
+    uint64 schids[TSG_MAX_SERVERS];
+    size_t count = 0;
+    size_t i;
+    int check_dialogs = 0;
+    int idle;
+    uint64_t now;
+    TSGReconnectTask task;
+
+    state_lock();
+    now = now_ms();
+    for (i = 0; i < TSG_MAX_SERVERS; ++i) {
+        TSGServerState* st = &states[i];
+        if (!st->used || !st->schid) continue;
+        schids[count++] = st->schid;
+        if (st->is_talking) last_activity_ms = now;
+        if (st->host_message_close_until_ms) {
+            check_dialogs |= st->auto_close_host_message;
+            if (now >= st->host_message_close_until_ms) st->host_message_close_until_ms = 0;
+        }
+    }
+    idle = now - last_activity_ms >= TSG_AUTO_AWAY_MS;
+    state_unlock();
+
+    if (check_dialogs) tsg_ui_close_host_messages();
+    for (i = 0; i < count; ++i) {
+        update_auto_away(schids[i], idle);
+        restore_reconnect_channel(schids[i], now);
+    }
+    task = pop_reconnect_task(now);
+    if (task.valid) run_reconnect_task(&task);
 }
 
 static struct PluginHotkey* make_hotkey(const char* keyword, const char* description)
@@ -1239,6 +1318,14 @@ static struct PluginMenuItem* make_menu(enum PluginMenuType type, int id, const 
     return item;
 }
 
+static uint64_t current_server(void)
+{
+    return ts3Functions.getCurrentServerConnectionHandlerID ? ts3Functions.getCurrentServerConnectionHandlerID() : 0;
+}
+
+static void populate_controls(uint64_t server, void* menu);
+static void select_control(uint64_t server, int id);
+
 TSG_EXPORT const char* ts3plugin_name(void) { return "TSGuard"; }
 TSG_EXPORT const char* ts3plugin_version(void) { return TSG_VERSION; }
 TSG_EXPORT int ts3plugin_apiVersion(void) { return TSG_PLUGIN_API_VERSION; }
@@ -1255,25 +1342,41 @@ TSG_EXPORT void ts3plugin_setFunctionPointers(const struct TS3Functions funcs)
 
 TSG_EXPORT int ts3plugin_init(void)
 {
+    uint64* schids = NULL;
+    size_t i;
+
     memset(states, 0, sizeof(states));
     load_preferences();
-    set_worker_stop(0);
-    if (start_worker_thread()) {
-        worker_started = 1;
-    } else {
-        worker_started = 0;
-        tsg_log(0, LogLevel_WARNING, "Worker thread failed to start; Auto Away and delayed reconnect will be unavailable.");
+    if (ts3Functions.freeMemory && ts3Functions.getServerConnectionHandlerList &&
+        ts3Functions.getServerConnectionHandlerList(&schids) == 0 && schids) {
+        for (i = 0; schids[i]; ++i) {
+            TSGServerState* st = state_for(schids[i]);
+            int status;
+            if (st && ts3Functions.getConnectionStatus &&
+                ts3Functions.getConnectionStatus(schids[i], &status) == 0 &&
+                status == STATUS_CONNECTION_ESTABLISHED) capture_connection_snapshot(schids[i], st, 0);
+        }
+        ts3Functions.freeMemory(schids);
     }
+    note_activity();
+    tsg_ui_start(ui_tick, note_activity, auto_close_host_message);
+    tsg_ui_hook_controls(current_server, populate_controls, select_control);
     tsg_log(0, LogLevel_INFO, "Loaded");
     return 0;
 }
 
 TSG_EXPORT void ts3plugin_shutdown(void)
 {
-    set_worker_stop(1);
-    if (worker_started) {
-        join_worker_thread();
-        worker_started = 0;
+    tsg_ui_stop();
+    while (auto_kick_list) {
+        TSGAutoKick* next = auto_kick_list->next;
+        free(auto_kick_list);
+        auto_kick_list = next;
+    }
+    while (guarded_channel_names) {
+        TSGChannelName* next = guarded_channel_names->next;
+        free(guarded_channel_names);
+        guarded_channel_names = next;
     }
     free(pluginID);
     pluginID = NULL;
@@ -1325,32 +1428,39 @@ TSG_EXPORT void ts3plugin_initMenus(struct PluginMenuItem*** menuItems, char** m
     if (menuIcon) *menuIcon = NULL;
     if (!menuItems) return;
 
-    *menuItems = (struct PluginMenuItem**)calloc(18, sizeof(struct PluginMenuItem*));
+    *menuItems = calloc(5, sizeof(**menuItems));
     if (!*menuItems) return;
 
     (*menuItems)[n++] = make_menu(PLUGIN_MENU_TYPE_CLIENT, TSG_MENU_FOLLOW_CLIENT, "Follow/unfollow client");
+    (*menuItems)[n++] = make_menu(PLUGIN_MENU_TYPE_CLIENT, TSG_MENU_ADD_AUTO_KICK, "Add to auto-kick (this server)");
+    (*menuItems)[n++] = make_menu(PLUGIN_MENU_TYPE_CHANNEL, TSG_MENU_GUARD_CHANNEL_NAME, "Guard / unguard channel name");
+    (*menuItems)[n++] = make_menu(PLUGIN_MENU_TYPE_GLOBAL, TSG_MENU_OPEN_CONTROLS, "Controls");
+}
 
-    (*menuItems)[n++] = make_menu(PLUGIN_MENU_TYPE_GLOBAL, TSG_MENU_TOGGLE_ANTIMOVE, "Toggle AntiMove / AntiKick");
-    (*menuItems)[n++] = make_menu(PLUGIN_MENU_TYPE_GLOBAL, TSG_MENU_TOGGLE_SERVER_KICK, "Toggle Anti Server Kick");
-    (*menuItems)[n++] = make_menu(PLUGIN_MENU_TYPE_GLOBAL, TSG_MENU_TOGGLE_TEMP_BAN, "Toggle Anti Server Temporary Ban");
-    (*menuItems)[n++] = make_menu(PLUGIN_MENU_TYPE_GLOBAL, TSG_MENU_TOGGLE_ECHO_BACK, "Toggle Poke/Message Back");
-    (*menuItems)[n++] = make_menu(PLUGIN_MENU_TYPE_GLOBAL, TSG_MENU_TOGGLE_AUTO_AWAY, "Toggle Auto Away (5 min)");
-    (*menuItems)[n++] = make_menu(PLUGIN_MENU_TYPE_GLOBAL, TSG_MENU_TOGGLE_GROUP_GUARD, "Toggle Anti Group Removal");
-    (*menuItems)[n++] = make_menu(PLUGIN_MENU_TYPE_GLOBAL, TSG_MENU_TOGGLE_HOST_MESSAGE, "Toggle Auto Close Server Message");
-    (*menuItems)[n++] = make_menu(PLUGIN_MENU_TYPE_GLOBAL, TSG_MENU_RETURN_LAST, "Return to last channel");
+static int* toggle_value(TSGServerState* st, const TSGToggle* toggle)
+{
+    return (int*)((char*)st + toggle->offset);
+}
 
-    (*menuItems)[n++] = make_menu(PLUGIN_MENU_TYPE_GLOBAL, TSG_MENU_STATUS_HEADER, "--- Current status ---");
-    (*menuItems)[n++] = make_menu(PLUGIN_MENU_TYPE_GLOBAL, TSG_MENU_STATUS_ANTIMOVE, "● AntiMove / AntiKick");
-    (*menuItems)[n++] = make_menu(PLUGIN_MENU_TYPE_GLOBAL, TSG_MENU_STATUS_SERVER_KICK, "● Anti Server Kick");
-    (*menuItems)[n++] = make_menu(PLUGIN_MENU_TYPE_GLOBAL, TSG_MENU_STATUS_TEMP_BAN, "● Anti Server Temporary Ban");
-    (*menuItems)[n++] = make_menu(PLUGIN_MENU_TYPE_GLOBAL, TSG_MENU_STATUS_ECHO, "● Poke/Message Back");
-    (*menuItems)[n++] = make_menu(PLUGIN_MENU_TYPE_GLOBAL, TSG_MENU_STATUS_AUTO_AWAY, "● Auto Away");
-    (*menuItems)[n++] = make_menu(PLUGIN_MENU_TYPE_GLOBAL, TSG_MENU_STATUS_GROUP_GUARD, "● Anti Group Removal");
-    (*menuItems)[n++] = make_menu(PLUGIN_MENU_TYPE_GLOBAL, TSG_MENU_STATUS_HOST_MESSAGE, "● Auto Close Server Message");
-    (*menuItems)[n] = NULL;
-
-    if (ts3Functions.getCurrentServerConnectionHandlerID) {
-        refresh_menu_status(ts3Functions.getCurrentServerConnectionHandlerID());
+static void apply_toggle(uint64 schid, TSGServerState* st, const TSGToggle* toggle, const char* argument)
+{
+    int* current = toggle_value(st, toggle);
+    int ok;
+    int value;
+    state_lock();
+    value = parse_toggle(argument, *current, &ok);
+    *current = value;
+    state_unlock();
+    if (!ok) {
+        tsg_print(schid, "Usage: /tsg %s [on|off|toggle]", toggle->command);
+        return;
+    }
+    persist_state_options(st);
+    tsg_print(schid, "%s %s.", toggle->label, onoff(value));
+    if (value && (toggle->id == TSG_MENU_TOGGLE_SERVER_KICK || toggle->id == TSG_MENU_TOGGLE_TEMP_BAN)) {
+        capture_connection_snapshot(schid, st, 0);
+    } else if (toggle->id == TSG_MENU_TOGGLE_GROUP_GUARD) {
+        capture_group_state(schid, st);
     }
 }
 
@@ -1358,10 +1468,10 @@ TSG_EXPORT int ts3plugin_processCommand(uint64 schid, const char* command)
 {
     char buf[TSG_COMMAND_MAX];
     char* save = NULL;
-    char* cmd;
+    const char* cmd;
     char* arg;
     TSGServerState* st = state_for(schid);
-    int ok;
+    size_t i;
 
     if (!st) return 0;
 
@@ -1377,89 +1487,14 @@ TSG_EXPORT int ts3plugin_processCommand(uint64 schid, const char* command)
         print_help(schid);
         return 0;
     }
-    if (!strcasecmp(cmd, "antimove") || !strcasecmp(cmd, "antikick")) {
-        st->anti_move = parse_toggle(arg, st->anti_move, &ok);
-        if (!ok) tsg_print(schid, "Usage: /tsg antimove [on|off|toggle]");
-        else {
-            tsg_print(schid, "AntiMove / AntiKick %s.", onoff(st->anti_move));
-            persist_state_options(st);
+    if (!strcasecmp(cmd, "antikick")) cmd = "antimove";
+    if (!strcasecmp(cmd, "groupguard")) cmd = "groups";
+    if (!strcasecmp(cmd, "servermessage")) cmd = "hostmessage";
+    for (i = 0; i < sizeof(toggles) / sizeof(toggles[0]); ++i) {
+        if (!strcasecmp(cmd, toggles[i].command)) {
+            apply_toggle(schid, st, &toggles[i], arg);
+            return 0;
         }
-        refresh_menu_status(schid);
-        return 0;
-    }
-    if (!strcasecmp(cmd, "serverkick")) {
-        st->anti_server_kick = parse_toggle(arg, st->anti_server_kick, &ok);
-        if (!ok) tsg_print(schid, "Usage: /tsg serverkick [on|off|toggle]");
-        else {
-            tsg_print(schid, "Anti Server Kick %s.", onoff(st->anti_server_kick));
-            if (st->anti_server_kick) capture_connection_snapshot(schid, st);
-            persist_state_options(st);
-        }
-        refresh_menu_status(schid);
-        return 0;
-    }
-    if (!strcasecmp(cmd, "tempban")) {
-        st->anti_temp_ban = parse_toggle(arg, st->anti_temp_ban, &ok);
-        if (!ok) tsg_print(schid, "Usage: /tsg tempban [on|off|toggle]");
-        else {
-            tsg_print(schid, "Anti Server Temporary Ban %s.", onoff(st->anti_temp_ban));
-            if (st->anti_temp_ban) capture_connection_snapshot(schid, st);
-            persist_state_options(st);
-        }
-        refresh_menu_status(schid);
-        return 0;
-    }
-    if (!strcasecmp(cmd, "echo")) {
-        st->echo_back = parse_toggle(arg, st->echo_back, &ok);
-        if (!ok) tsg_print(schid, "Usage: /tsg echo [on|off|toggle]");
-        else {
-            tsg_print(schid, "Poke/Message Back %s.", onoff(st->echo_back));
-            persist_state_options(st);
-        }
-        refresh_menu_status(schid);
-        return 0;
-    }
-    if (!strcasecmp(cmd, "autoaway")) {
-        state_lock();
-        st->auto_away = parse_toggle(arg, st->auto_away, &ok);
-        state_unlock();
-        if (!ok) tsg_print(schid, "Usage: /tsg autoaway [on|off|toggle]");
-        else {
-            tsg_print(schid, "Auto Away (5 min) %s.", onoff(st->auto_away));
-            persist_state_options(st);
-        }
-        refresh_menu_status(schid);
-        return 0;
-    }
-    if (!strcasecmp(cmd, "groups") || !strcasecmp(cmd, "groupguard")) {
-        st->anti_group_removal = parse_toggle(arg, st->anti_group_removal, &ok);
-        if (!ok) tsg_print(schid, "Usage: /tsg groups [on|off|toggle]");
-        else {
-            tsg_print(schid, "Anti Server/Channel Group Removal %s.", onoff(st->anti_group_removal));
-            persist_state_options(st);
-        }
-        capture_group_state(schid, st);
-        refresh_menu_status(schid);
-        return 0;
-    }
-    if (!strcasecmp(cmd, "hostmessage") || !strcasecmp(cmd, "servermessage")) {
-        st->auto_close_host_message = parse_toggle(arg, st->auto_close_host_message, &ok);
-        if (!ok) tsg_print(schid, "Usage: /tsg hostmessage [on|off|toggle]");
-        else {
-            tsg_print(schid, "Auto Close Server Message %s.", onoff(st->auto_close_host_message));
-            persist_state_options(st);
-        }
-        refresh_menu_status(schid);
-        return 0;
-    }
-    if (!strcasecmp(cmd, "logging")) {
-        st->logging = parse_toggle(arg, st->logging, &ok);
-        if (!ok) tsg_print(schid, "Usage: /tsg logging [on|off|toggle]");
-        else {
-            tsg_print(schid, "Event logging %s.", onoff(st->logging));
-            persist_state_options(st);
-        }
-        return 0;
     }
     if (!strcasecmp(cmd, "back")) {
         if (!st->last_channel) tsg_print(schid, "No previous channel recorded yet.");
@@ -1505,53 +1540,90 @@ TSG_EXPORT void ts3plugin_onHotkeyEvent(const char* keyword)
     TSGServerState* st = state_for(schid);
     if (!st || !keyword) return;
 
-    if (!strcmp(keyword, "tsg_toggle_antimove")) {
-        st->anti_move = !st->anti_move;
-        persist_state_options(st);
-        tsg_print(schid, "AntiMove / AntiKick %s.", onoff(st->anti_move));
-    } else if (!strcmp(keyword, "tsg_toggle_serverkick")) {
-        st->anti_server_kick = !st->anti_server_kick;
-        if (st->anti_server_kick) capture_connection_snapshot(schid, st);
-        persist_state_options(st);
-        tsg_print(schid, "Anti Server Kick %s.", onoff(st->anti_server_kick));
-    } else if (!strcmp(keyword, "tsg_toggle_tempban")) {
-        st->anti_temp_ban = !st->anti_temp_ban;
-        if (st->anti_temp_ban) capture_connection_snapshot(schid, st);
-        persist_state_options(st);
-        tsg_print(schid, "Anti Server Temporary Ban %s.", onoff(st->anti_temp_ban));
-    } else if (!strcmp(keyword, "tsg_toggle_echo")) {
-        st->echo_back = !st->echo_back;
-        persist_state_options(st);
-        tsg_print(schid, "Poke/Message Back %s.", onoff(st->echo_back));
-    } else if (!strcmp(keyword, "tsg_toggle_autoaway")) {
-        state_lock();
-        st->auto_away = !st->auto_away;
-        state_unlock();
-        persist_state_options(st);
-        tsg_print(schid, "Auto Away (5 min) %s.", onoff(st->auto_away));
-    } else if (!strcmp(keyword, "tsg_toggle_groups")) {
-        st->anti_group_removal = !st->anti_group_removal;
-        capture_group_state(schid, st);
-        persist_state_options(st);
-        tsg_print(schid, "Anti Server/Channel Group Removal %s.", onoff(st->anti_group_removal));
-    } else if (!strcmp(keyword, "tsg_toggle_hostmessage")) {
-        st->auto_close_host_message = !st->auto_close_host_message;
-        persist_state_options(st);
-        tsg_print(schid, "Auto Close Server Message %s.", onoff(st->auto_close_host_message));
-    } else if (!strcmp(keyword, "tsg_return_last")) {
-        if (st->last_channel) move_self(schid, st->last_channel, "", "ReturnLast");
-        else tsg_print(schid, "No previous channel recorded yet.");
-    } else if (!strcmp(keyword, "tsg_stop_follow")) {
-        st->follow_client = 0;
-        tsg_print(schid, "AutoFollow %s.", TSG_OFF);
+    for (size_t i = 0; i < sizeof(toggles) / sizeof(toggles[0]); ++i) {
+        if (toggles[i].hotkey && !strcmp(keyword, toggles[i].hotkey)) {
+            apply_toggle(schid, st, &toggles[i], NULL);
+            return;
+        }
     }
-    refresh_menu_status(schid);
+    if (!strcmp(keyword, "tsg_return_last")) ts3plugin_processCommand(schid, "back");
+    else if (!strcmp(keyword, "tsg_stop_follow")) ts3plugin_processCommand(schid, "follow off");
+}
+
+static void populate_controls(uint64_t server, void* menu)
+{
+    uint64 schid = (uint64)server;
+    TSGServerState* st = state_for(schid);
+    const TSGAutoKick* entry;
+    char* uid;
+    int id = TSG_MENU_REMOVE_AUTO_KICK;
+    int separator_added = 0;
+    if (!st) return;
+
+    for (size_t i = 0; i < sizeof(toggles) / sizeof(toggles[0]); ++i) {
+        tsg_ui_add_action(menu, toggles[i].id, toggles[i].label, *toggle_value(st, &toggles[i]));
+    }
+    tsg_ui_add_separator(menu);
+    tsg_ui_add_action(menu, TSG_MENU_RETURN_LAST, "Return to last channel", -1);
+
+    if (!auto_kick_list || !(uid = get_server_uid(schid))) return;
+    for (entry = auto_kick_list; entry; entry = entry->next, ++id) {
+        char label[TSG_NICK_MAX + 32];
+        if (strcmp(entry->server, uid)) continue;
+        if (!separator_added) {
+            tsg_ui_add_separator(menu);
+            separator_added = 1;
+        }
+        snprintf(label, sizeof(label), "Remove from auto-kick: %s", entry->nickname);
+        tsg_ui_add_action(menu, id, label, -1);
+    }
+    ts3Functions.freeMemory(uid);
+}
+
+static void select_control(uint64_t server, int id)
+{
+    uint64 schid = (uint64)server;
+    TSGServerState* st = state_for(schid);
+    if (!st) return;
+    for (size_t i = 0; i < sizeof(toggles) / sizeof(toggles[0]); ++i) {
+        if (toggles[i].id == id) {
+            apply_toggle(schid, st, &toggles[i], NULL);
+            return;
+        }
+    }
+    if (id == TSG_MENU_RETURN_LAST) {
+        ts3plugin_processCommand(schid, "back");
+    } else if (id >= TSG_MENU_REMOVE_AUTO_KICK) {
+        TSGAutoKick** entry = &auto_kick_list;
+        int index = TSG_MENU_REMOVE_AUTO_KICK;
+        while (*entry && index < id) {
+            entry = &(*entry)->next;
+            ++index;
+        }
+        if (*entry) {
+            TSGAutoKick* removed = *entry;
+            *entry = removed->next;
+            save_preferences();
+            tsg_print(schid, "Removed %s from auto-kick.", removed->nickname);
+            free(removed);
+        }
+    }
 }
 
 TSG_EXPORT void ts3plugin_onMenuItemEvent(uint64 schid, enum PluginMenuType type, int menuItemID, uint64 selectedItemID)
 {
     TSGServerState* st = state_for(schid);
     if (!st) return;
+
+    if (type == PLUGIN_MENU_TYPE_CHANNEL && menuItemID == TSG_MENU_GUARD_CHANNEL_NAME) {
+        toggle_channel_name(schid, selectedItemID);
+        return;
+    }
+
+    if (type == PLUGIN_MENU_TYPE_CLIENT && menuItemID == TSG_MENU_ADD_AUTO_KICK) {
+        add_auto_kick_target(schid, (anyID)selectedItemID);
+        return;
+    }
 
     if (type == PLUGIN_MENU_TYPE_CLIENT && menuItemID == TSG_MENU_FOLLOW_CLIENT) {
         anyID target = (anyID)selectedItemID;
@@ -1569,88 +1641,59 @@ TSG_EXPORT void ts3plugin_onMenuItemEvent(uint64 schid, enum PluginMenuType type
         return;
     }
 
-    if (type != PLUGIN_MENU_TYPE_GLOBAL) return;
-
-    switch (menuItemID) {
-        case TSG_MENU_TOGGLE_ANTIMOVE:
-            st->anti_move = !st->anti_move;
-            persist_state_options(st);
-            tsg_print(schid, "AntiMove / AntiKick %s.", onoff(st->anti_move));
-            break;
-        case TSG_MENU_TOGGLE_SERVER_KICK:
-            st->anti_server_kick = !st->anti_server_kick;
-            if (st->anti_server_kick) capture_connection_snapshot(schid, st);
-            persist_state_options(st);
-            tsg_print(schid, "Anti Server Kick %s.", onoff(st->anti_server_kick));
-            break;
-        case TSG_MENU_TOGGLE_TEMP_BAN:
-            st->anti_temp_ban = !st->anti_temp_ban;
-            if (st->anti_temp_ban) capture_connection_snapshot(schid, st);
-            persist_state_options(st);
-            tsg_print(schid, "Anti Server Temporary Ban %s.", onoff(st->anti_temp_ban));
-            break;
-        case TSG_MENU_TOGGLE_ECHO_BACK:
-            st->echo_back = !st->echo_back;
-            persist_state_options(st);
-            tsg_print(schid, "Poke/Message Back %s.", onoff(st->echo_back));
-            break;
-        case TSG_MENU_TOGGLE_AUTO_AWAY:
-            state_lock();
-            st->auto_away = !st->auto_away;
-            state_unlock();
-            persist_state_options(st);
-            tsg_print(schid, "Auto Away (5 min) %s.", onoff(st->auto_away));
-            break;
-        case TSG_MENU_TOGGLE_GROUP_GUARD:
-            st->anti_group_removal = !st->anti_group_removal;
-            capture_group_state(schid, st);
-            persist_state_options(st);
-            tsg_print(schid, "Anti Server/Channel Group Removal %s.", onoff(st->anti_group_removal));
-            break;
-        case TSG_MENU_TOGGLE_HOST_MESSAGE:
-            st->auto_close_host_message = !st->auto_close_host_message;
-            persist_state_options(st);
-            tsg_print(schid, "Auto Close Server Message %s.", onoff(st->auto_close_host_message));
-            break;
-        case TSG_MENU_RETURN_LAST:
-            if (st->last_channel) move_self(schid, st->last_channel, "", "ReturnLast");
-            else tsg_print(schid, "No previous channel recorded yet.");
-            break;
-        default:
-            break;
+    if (type == PLUGIN_MENU_TYPE_GLOBAL && menuItemID == TSG_MENU_OPEN_CONTROLS) {
+        tsg_ui_open_menu(schid, populate_controls, select_control);
     }
-    refresh_menu_status(schid);
-}
-
-TSG_EXPORT void ts3plugin_currentServerConnectionChanged(uint64 schid)
-{
-    refresh_menu_status(schid);
 }
 
 TSG_EXPORT void ts3plugin_onConnectStatusChangeEvent(uint64 schid, int newStatus, unsigned int errorNumber)
 {
     TSGServerState* st = state_for(schid);
-    TSGReconnectTask task;
+    int background_reconnect = 0;
     (void)errorNumber;
     if (!st) return;
 
-    if (newStatus == STATUS_DISCONNECTED && st->reconnect_pending &&
-        st->reconnect_kind == TSG_RECONNECT_SERVER_KICK) {
-        task = take_reconnect_task(schid, TSG_RECONNECT_SERVER_KICK);
-        if (task.valid) {
-            run_reconnect_task(&task);
-        }
-        return;
+    state_lock();
+    if (newStatus == STATUS_CONNECTED || newStatus == STATUS_CONNECTION_ESTABLISHING ||
+        newStatus == STATUS_CONNECTION_ESTABLISHED) {
+        st->host_message_close_until_ms = now_ms() + TSG_HOST_MESSAGE_CLOSE_MS;
+        background_reconnect = st->restore_channel_until_ms >= now_ms() && st->restore_channel_until_ms;
+    } else if (newStatus == STATUS_DISCONNECTED) {
+        st->host_message_close_until_ms = 0;
+        st->auto_away_owned = 0;
+        st->is_talking = 0;
+        st->requested_channel = 0;
     }
+    if (newStatus == STATUS_CONNECTION_ESTABLISHED) {
+        st->reconnect_pending = 0;
+    }
+    state_unlock();
+    if (background_reconnect) tsg_ui_keep_reconnect_in_background();
 
     if (newStatus == STATUS_CONNECTION_ESTABLISHED) {
-        state_lock();
-        st->reconnect_pending = 0;
-        state_unlock();
-        capture_connection_snapshot(schid, st);
-        schedule_host_message_close(schid, st);
-        refresh_menu_status(schid);
+        anyID* clients = NULL;
+        size_t i;
+        st->server_uid[0] = '\0';
+        capture_connection_snapshot(schid, st, 0);
+        if (auto_kick_list && ts3Functions.getClientList && ts3Functions.freeMemory &&
+            ts3Functions.getClientList(schid, &clients) == 0 && clients) {
+            for (i = 0; clients[i]; ++i) auto_kick_on_entry(schid, clients[i]);
+            ts3Functions.freeMemory(clients);
+        }
     }
+}
+
+TSG_EXPORT void ts3plugin_onTalkStatusChangeEvent(uint64 schid, int status, int isReceivedWhisper, anyID clientID)
+{
+    TSGServerState* st = state_for(schid);
+    anyID me;
+    (void)isReceivedWhisper;
+    if (!st || !get_self_id(schid, &me) || clientID != me) return;
+
+    state_lock();
+    st->is_talking = status == STATUS_TALKING;
+    last_activity_ms = now_ms();
+    state_unlock();
 }
 
 TSG_EXPORT void ts3plugin_onClientMoveEvent(uint64 schid, anyID clientID, uint64 oldChannelID, uint64 newChannelID,
@@ -1658,20 +1701,27 @@ TSG_EXPORT void ts3plugin_onClientMoveEvent(uint64 schid, anyID clientID, uint64
 {
     anyID me;
     TSGServerState* st = state_for(schid);
-    (void)visibility;
     (void)moveMessage;
     if (!st) return;
 
+    if (visibility == ENTER_VISIBILITY && newChannelID) auto_kick_on_entry(schid, clientID);
     follow_move(schid, clientID, newChannelID);
 
-    if (get_self_id(schid, &me) && clientID == me) {
-        if (st->suppress_self_move_events > 0) {
-            st->suppress_self_move_events--;
-        } else if (oldChannelID && newChannelID && oldChannelID != newChannelID) {
+    if (newChannelID && get_self_id(schid, &me) && clientID == me) {
+        if (newChannelID != st->requested_channel && oldChannelID && oldChannelID != newChannelID) {
             st->last_channel = oldChannelID;
         }
-        capture_connection_snapshot(schid, st);
+        st->requested_channel = 0;
+        capture_channel(schid, st, newChannelID);
+        capture_group_state(schid, st);
     }
+}
+
+TSG_EXPORT void ts3plugin_onClientMoveSubscriptionEvent(uint64 schid, anyID clientID, uint64 oldChannelID,
+                                                       uint64 newChannelID, int visibility)
+{
+    (void)oldChannelID;
+    if (visibility == ENTER_VISIBILITY && newChannelID) auto_kick_on_entry(schid, clientID);
 }
 
 TSG_EXPORT void ts3plugin_onClientMoveMovedEvent(uint64 schid, anyID clientID, uint64 oldChannelID, uint64 newChannelID,
@@ -1680,10 +1730,10 @@ TSG_EXPORT void ts3plugin_onClientMoveMovedEvent(uint64 schid, anyID clientID, u
 {
     anyID me;
     TSGServerState* st = state_for(schid);
-    (void)visibility;
     (void)moverUniqueIdentifier;
     if (!st) return;
 
+    if (visibility == ENTER_VISIBILITY && newChannelID) auto_kick_on_entry(schid, clientID);
     follow_move(schid, clientID, newChannelID);
     if (!get_self_id(schid, &me) || clientID != me) return;
 
@@ -1698,7 +1748,7 @@ TSG_EXPORT void ts3plugin_onClientMoveMovedEvent(uint64 schid, anyID clientID, u
 
     if (st->anti_move && oldChannelID) {
         if (!move_self(schid, oldChannelID, "", "AntiMove")) {
-            tsg_print(schid, "AntiMove couldn't return you. Channel may require a password/permission, or the limiter fired.");
+            tsg_print(schid, "AntiMove couldn't return you. Channel may require a password or permission.");
         }
     }
 }
@@ -1709,10 +1759,10 @@ TSG_EXPORT void ts3plugin_onClientKickFromChannelEvent(uint64 schid, anyID clien
 {
     anyID me;
     TSGServerState* st = state_for(schid);
-    (void)visibility;
     (void)kickerUniqueIdentifier;
     if (!st) return;
 
+    if (visibility == ENTER_VISIBILITY && newChannelID) auto_kick_on_entry(schid, clientID);
     follow_move(schid, clientID, newChannelID);
     if (!get_self_id(schid, &me) || clientID != me) return;
 
@@ -1725,9 +1775,13 @@ TSG_EXPORT void ts3plugin_onClientKickFromChannelEvent(uint64 schid, anyID clien
     }
 
     if (st->anti_move && oldChannelID) {
-        if (!move_self(schid, oldChannelID, "", "AntiKick")) {
+        capture_channel(schid, st, oldChannelID);
+        if (!move_self(schid, oldChannelID, st->channel_password, "AntiKick")) {
             tsg_print(schid, "AntiKick couldn't return you. Try /tsg back <password> for password-protected channels.");
+            capture_channel(schid, st, newChannelID);
         }
+    } else if (newChannelID) {
+        capture_channel(schid, st, newChannelID);
     }
 }
 
@@ -1737,14 +1791,23 @@ TSG_EXPORT void ts3plugin_onClientKickFromServerEvent(uint64 schid, anyID client
 {
     anyID me;
     TSGServerState* st = state_for(schid);
+    const char* kicker = NULL;
     (void)newChannelID;
     (void)visibility;
-    (void)kickerUniqueIdentifier;
-    if (!st || !get_self_id(schid, &me) || clientID != me) return;
+    if (!st || !get_self_id(schid, &me)) return;
+
+    if (kickerID && kickerID != me && kickerID != clientID && kickerUniqueIdentifier && *kickerUniqueIdentifier &&
+        (!kickMessage || strcmp(kickMessage, TSG_KICK_REASON))) kicker = kickerUniqueIdentifier;
+
+    if (clientID != me) {
+        if (st->kick_guard && kicker) {
+            request_auto_kick(schid, kickerID, kickerName && *kickerName ? kickerName : kicker);
+        }
+        return;
+    }
 
     if (oldChannelID) st->last_channel = oldChannelID;
     st->follow_client = 0;
-    capture_connection_snapshot(schid, st);
 
     if (st->logging) {
         tsg_log(schid, LogLevel_INFO, "Server-kicked by %s (%u): %s",
@@ -1753,7 +1816,67 @@ TSG_EXPORT void ts3plugin_onClientKickFromServerEvent(uint64 schid, anyID client
     }
 
     if (st->anti_server_kick) {
-        schedule_reconnect(schid, st, TSG_RECONNECT_SERVER_KICK, 1, 0);
+        schedule_reconnect(schid, st, TSG_RECONNECT_SERVER_KICK, 1, oldChannelID, st->kick_back ? kicker : NULL);
+    }
+}
+
+TSG_EXPORT void ts3plugin_onClientIDsEvent(uint64 schid, const char* uniqueClientIdentifier, anyID clientID,
+                                         const char* clientName)
+{
+    TSGServerState* st = state_for(schid);
+    anyID me;
+    if (!st || !st->kick_back || st->kick_back_until_ms <= now_ms() || !uniqueClientIdentifier ||
+        !*uniqueClientIdentifier || strcmp(st->kick_back_target, uniqueClientIdentifier) ||
+        !clientID || !get_self_id(schid, &me) || clientID == me ||
+        !server_matches_uid(schid, st->restore_server_uid)) return;
+
+    st->kick_back_until_ms = 0;
+    request_auto_kick(schid, clientID, clientName && *clientName ? clientName : uniqueClientIdentifier);
+}
+
+TSG_EXPORT void ts3plugin_onUpdateChannelEditedEvent(uint64 schid, uint64 channelID, anyID invokerID,
+                                                   const char* invokerName, const char* invokerUniqueIdentifier)
+{
+    TSGChannelName* rule;
+    char* server;
+    char* name = NULL;
+    unsigned int err;
+    (void)invokerID;
+    (void)invokerName;
+    (void)invokerUniqueIdentifier;
+    if (!guarded_channel_names || !ts3Functions.getChannelVariableAsString ||
+        !ts3Functions.setChannelVariableAsString || !ts3Functions.flushChannelUpdates) return;
+
+    server = get_server_uid(schid);
+    if (!server) return;
+    rule = *find_channel_name_rule(server, channelID);
+    ts3Functions.freeMemory(server);
+    if (!rule || ts3Functions.getChannelVariableAsString(schid, channelID, CHANNEL_NAME, &name) != 0 || !name) return;
+
+    if (strcmp(rule->name, name)) {
+        err = ts3Functions.setChannelVariableAsString(schid, channelID, CHANNEL_NAME, rule->name);
+        if (!err) err = ts3Functions.flushChannelUpdates(schid, channelID, NULL);
+        if (err) tsg_print(schid, "Could not restore channel name %s (error %u).", rule->name, err);
+    }
+    ts3Functions.freeMemory(name);
+}
+
+TSG_EXPORT void ts3plugin_onDelChannelEvent(uint64 schid, uint64 channelID, anyID invokerID,
+                                          const char* invokerName, const char* invokerUniqueIdentifier)
+{
+    TSGChannelName** rule;
+    char* server;
+    (void)invokerID;
+    (void)invokerName;
+    (void)invokerUniqueIdentifier;
+    if (!guarded_channel_names || !(server = get_server_uid(schid))) return;
+    rule = find_channel_name_rule(server, channelID);
+    ts3Functions.freeMemory(server);
+    if (*rule) {
+        TSGChannelName* removed = *rule;
+        *rule = removed->next;
+        free(removed);
+        save_preferences();
     }
 }
 
@@ -1771,7 +1894,6 @@ TSG_EXPORT void ts3plugin_onClientBanFromServerEvent(uint64 schid, anyID clientI
 
     if (oldChannelID) st->last_channel = oldChannelID;
     st->follow_client = 0;
-    capture_connection_snapshot(schid, st);
 
     if (st->logging) {
         tsg_log(schid, LogLevel_INFO, "Server-ban by %s (%u), duration=%llu sec: %s",
@@ -1782,7 +1904,7 @@ TSG_EXPORT void ts3plugin_onClientBanFromServerEvent(uint64 schid, anyID clientI
 
     if (st->anti_temp_ban) {
         if (banTime > 0) {
-            schedule_reconnect(schid, st, TSG_RECONNECT_TEMP_BAN, banTime + 1ULL, banTime);
+            schedule_reconnect(schid, st, TSG_RECONNECT_TEMP_BAN, banTime + 5ULL, oldChannelID, NULL);
         } else {
             tsg_log(schid, LogLevel_INFO, "Permanent/indefinite ban detected; no reconnect scheduled.");
         }

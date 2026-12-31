@@ -1,122 +1,64 @@
 # TSGuard
 
-TSGuard is a TeamSpeak 3 client plugin for Windows x64 and Linux x64.
-
-## Features
-
-- **AntiMove / AntiKick** — returns you to the previous channel after another client moves or channel-kicks you.
-- **Anti Server Kick** — reconnects after a server kick and returns to the last channel when possible.
-- **Anti Server Temporary Ban** — reconnects after the temporary ban expires, with a one-second buffer.
-- **Poke/Message Back** — sends incoming private messages and pokes back to the sender.
-- **Auto Away** — sets Away after five minutes of TeamSpeak inactivity and clears it when activity resumes.
-- **Anti Group Removal** — attempts to restore removed server/channel groups when your permissions allow it.
-- **AutoFollow** — follows another client between channels.
-- **Return to last channel** — available from the plugin menu, command, and hotkey.
-- **Auto Close Server Message** — closes the modal server message shortly after joining.
-- **Event logging** — logs move, kick, ban, and group events.
+A TeamSpeak 3 plugin for Windows x64 and Linux x64. Use **Plugins → TSGuard** to enable features for the current server tab.
 
 ## Install
 
-Download `TSGuard.ts3_plugin` from the latest GitHub Release and open it with the TeamSpeak package installer.
-
-Platform-specific installers are also published:
-
-- Windows: `TSGuard-windows-amd64.zip`
-- Linux: `TSGuard-linux-amd64.tar.gz`
-
-### Windows
-
-The manual installer copies `tsguard_win64.dll` to:
-
-```text
-%APPDATA%\TS3Client\plugins\
-```
-
-Extract `TSGuard-windows-amd64.zip`, then run `install.ps1` with PowerShell.
-
-### Linux
-
-The manual installer copies `tsguard.so` to:
-
-```text
-~/.ts3client/plugins/
-```
-
-Extract `TSGuard-linux-amd64.tar.gz`, then run:
-
-```bash
-./install.sh
-```
-
-Restart TeamSpeak after installing or updating the plugin.
-
-## Commands
-
-Command prefix: `/tsg`
-
-```text
-/tsg status
-/tsg antimove on|off|toggle
-/tsg serverkick on|off|toggle
-/tsg tempban on|off|toggle
-/tsg echo on|off|toggle
-/tsg autoaway on|off|toggle
-/tsg groups on|off|toggle
-/tsg hostmessage on|off|toggle
-/tsg logging on|off|toggle
-/tsg back [channelPassword]
-/tsg follow <clientID>
-/tsg follow off
-/tsg help
-```
-
-`/tsg antikick` is an alias for `/tsg antimove`.
-
-## Defaults
-
-| Feature | Default |
-| --- | --- |
-| AntiMove / AntiKick | On |
-| Anti Server Kick | Off |
-| Anti Server Temporary Ban | Off |
-| Poke/Message Back | Off |
-| Auto Away | Off |
-| Anti Group Removal | Off |
-| Auto Close Server Message | Off |
-| Event logging | On |
-| AutoFollow | Off |
-
-Feature toggles are saved in the TeamSpeak config directory and restored after restarting the client/plugin.
-
-## Build
-
-TSGuard uses the TeamSpeak 3 Plugin SDK API 26 and CMake.
-
-### Arch Linux
-
-```bash
-sudo pacman -S --needed base-devel git cmake
-./scripts/bootstrap-sdk.sh
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build --parallel
-./scripts/install.sh build/out/tsguard.so
-```
-
-The convenience Makefile also works:
-
-```bash
-make sdk
-make
-make install
-```
+Quit TeamSpeak completely before copying the file. Download the file for your OS from the [latest release](https://github.com/x3BLIND8x/TSGuard/releases/latest). These commands assume it is in your Downloads folder.
 
 ### Windows x64
 
-Install Git, CMake, and Visual Studio 2022 Build Tools with the Desktop development with C++ workload. Then run:
+Download [`tsguard_win64.dll`](https://github.com/x3BLIND8x/TSGuard/releases/latest/download/tsguard_win64.dll). Paste this into PowerShell:
 
 ```powershell
-./scripts/bootstrap-sdk.ps1
+$plugins = Join-Path $env:APPDATA 'TS3Client\plugins'
+New-Item -ItemType Directory -Force -Path $plugins | Out-Null
+Copy-Item -LiteralPath "$HOME\Downloads\tsguard_win64.dll" -Destination $plugins -Force
+```
+
+### Linux x64
+
+Download [`tsguard.so`](https://github.com/x3BLIND8x/TSGuard/releases/latest/download/tsguard.so). Paste this into a terminal:
+
+```sh
+mkdir -p "$HOME/.ts3client/plugins"
+cp "$HOME/Downloads/tsguard.so" "$HOME/.ts3client/plugins/tsguard.so"
+```
+
+Reopen TeamSpeak 3. If TSGuard is disabled, turn it on in **Tools → Options → Addons → Plugins**. To update, quit TeamSpeak and copy the new file over the old one. To uninstall, delete the plugin file while TeamSpeak is closed. If a much older installation left `blondguard.so` or `blondguard_win64.dll` in the same folder, remove that file before reopening TeamSpeak.
+
+## Use
+
+**●** means on; **○** means off. Settings and lists are saved in `tsguard.conf` in your TeamSpeak config folder. AntiMove / AntiKick and event logging are on by default; other toggles are off.
+
+- **Reconnect after a kick:** Enable **Anti Server Kick**. TSGuard reconnects without requesting focus and tries to rejoin the channel you were kicked from. It uses a bookmark if exactly one bookmark name matches the connection hostname (case-insensitive); otherwise it uses the last connection details with default profiles. **Anti Server Temporary Ban** waits until the ban expires, plus five seconds.
+- **Kick back after reconnect:** Enable **Kick back after reconnect** as well as **Anti Server Kick**. TSGuard looks up the kicker’s identity after reconnecting to the same server and requests one server kick if that person is still connected.
+- **Kick clients who server-kick others:** Enable this toggle to request a server kick for the kicker when your client sees another person get server-kicked. Both kick-back options rely on your TeamSpeak permissions and ignore kicks from TSGuard to avoid loops.
+- **Auto-kick list:** Right-click a client and choose **Plugins → TSGuard → Add to auto-kick (this server)**. TSGuard asks to kick that identity now and when it becomes visible again. Click the entry at the bottom of the TSGuard menu to remove it.
+- **Restore a channel name:** Right-click a channel and choose **Plugins → TSGuard → Guard / unguard channel name** to save its current name. TSGuard restores that name when someone edits it, if your permissions allow. Click the same item again to stop guarding the name or before intentionally changing it.
+- **Auto Away:** Sets Away after five minutes without input or voice activity in TeamSpeak and clears it when you return.
+- **Auto Close Server Message:** Dismisses host-message dialogs that appear within five seconds of joining or reconnecting.
+
+Run `/tsg help` in TeamSpeak for chat commands, or `/tsg status` to check the active settings. Hotkeys are available in TeamSpeak’s hotkey settings.
+
+## Build
+
+Requires CMake, Qt 5.15 Widgets, and the TeamSpeak 3 Plugin SDK (API 26). The SDK bootstrap scripts download the official headers. The plugin uses TeamSpeak’s bundled Qt at runtime.
+
+**Linux:** Install your distribution’s Qt 5 development package (`qt5-base` on Arch, `qtbase5-dev` on Debian or Ubuntu), then run:
+
+```sh
+./scripts/bootstrap-sdk.sh
+make
+make test
+```
+
+**Windows:** Install Visual Studio Build Tools with the C++ desktop workload and Qt 5.15 for MSVC x64. Set `CMAKE_PREFIX_PATH` to that Qt installation, then run:
+
+```powershell
+.\scripts\bootstrap-sdk.ps1
 cmake -S . -B build -A x64
 cmake --build build --config Release --parallel
-./scripts/install-windows.ps1 -PluginPath ./build/out/tsguard_win64.dll
 ```
+
+The plugin file is written to `build/out/`.
